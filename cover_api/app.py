@@ -22,26 +22,38 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import logging
+import os
+import stat
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
+import tempfile
+import threading
 import time
 import traceback
+import uuid
+import weakref
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from threading import BoundedSemaphore
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import config as config_module
 from . import cleanup as cleanup_module
+from . import library as library_module
 from . import pipeline, rvc_worker, sources as sources_module, studio as studio_module
 from .jobs import JobManager
+from .tuning_audio import measure_audio, peek_comparison, prepare_comparison
 from .source_uploads import UploadStore
 
 logging.basicConfig(
@@ -63,6 +75,9 @@ class VoiceOverride(BaseModel):
 
     pitch: int | None = Field(default=None, ge=-24, le=24, description="变调半音")
     auto_pitch: bool | None = Field(default=None, description="自动男声升八度（pitch=0 时有效）")
+    pitch_mode: Literal['auto', 'original', 'manual'] | None = None
+    octave_repair: Literal['legacy', 'off', 'conservative'] | None = None
+    mix_profile: Literal['classic', 'soft'] | None = None
     index_rate: float | None = Field(default=None, ge=0.0, le=1.0, description="音色贴合度")
     protect: float | None = Field(default=None, ge=0.0, le=0.5, description="辅音保护")
     volume_envelope: float | None = Field(default=None, ge=0.0, le=1.0, description="音量包络")
@@ -91,13 +106,14 @@ class CoverRequest(BaseModel):
     source_hint: str = Field(default="auto", description="音源倾向：auto / music / bilibili")
     selected_track: dict[str, Any] | None = Field(default=None, description="从 /sources/search 选定的具体候选")
     preview_seconds: int = Field(default=0, ge=0, le=180, description="快速试听时长（秒），0 表示完整生成")
+    tuning_start: float | None = Field(default=None, ge=0, le=3600, allow_inf_nan=False)
     candidate_index: int = Field(default=0, ge=0, le=9, description="用第几个搜索结果（0 起），人声校验失败时可用下一个重试")
     pitch: int | None = Field(default=None, ge=-24, le=24, description="变调半音，男声歌建议 12")
     voice: VoiceOverride | None = Field(default=None, description="音色参数覆盖")
     requester: str = Field(default="", description="点歌人标识")
-    # 以下两个字段是调用方（插件）契约的一部分，API 内部暂不使用，保留兼容：
+    # 以下两个字段是调用方（插件）契约的一部分：
     stream_id: str = Field(default="", description="来源会话 id（插件会传，保留兼容）")
-    dedup_key: str = Field(default="", description="去重键占位（当前未实现服务端去重）")
+    dedup_key: str = Field(default="", description="幂等去重键（120 秒滑窗内同键同参复返原任务）")
 
     @model_validator(mode="after")
     def _need_source(self):
@@ -132,9 +148,13 @@ async def lifespan(_: FastAPI):
     root = Path(CFG["data_dir"])
     if cleanup_cfg.get("enabled", True):
         try:
-            res = cleanup_module.clean(root, cleanup_cfg,
-                                       skip_names=cleanup_module.collect_skip_ids(manager),
-                                       on_job_removed=manager.forget_many)
+            res = cleanup_module.clean(
+                root,
+                cleanup_cfg,
+                skip_names=cleanup_module.collect_skip_ids(manager),
+                on_job_removed=manager.forget_many,
+                skip_cache_tokens=cleanup_module.collect_skip_cache_tokens(manager),
+            )
             logger.info("启动缓存清理: %s", res)
         except Exception as exc:  # noqa: BLE001
             logger.warning("启动缓存清理失败: %s", exc)
@@ -207,12 +227,16 @@ def _read_gpu_info(force: bool = False) -> dict[str, Any] | None:
 def health() -> dict[str, Any]:
     active = manager.active_job()
     w = rvc_worker.POOL.status()
+    maint, _ = manager.is_maintenance()
     return {
         "status": "ok",
         "version": VERSION,
         "uptime": round(time.time() - STARTED, 1),
         "queue": manager._queue.qsize(),  # noqa: SLF001
         "running": bool(active),
+        "active_jobs": manager.active_count(),
+        "studio_busy": STUDIO.is_busy(),
+        "maintenance": maint,
         "active_job": active,
         "rvc_worker_alive": w["alive"],
         "source_order": CFG.get("source", {}).get("order") or [],
@@ -220,9 +244,22 @@ def health() -> dict[str, Any]:
     }
 
 
+def _compute_payload(gpu_info: dict[str, Any] | None = None) -> dict[str, Any]:
+    effective = config_module.resolve_compute_settings(CFG)
+    vram_total = (gpu_info or {}).get("vram_total_mb")
+    recommended = config_module.recommend_compute_profile(vram_total)
+    return {
+        "profile": effective["profile"],
+        "recommended_profile": recommended,
+        "effective": effective,
+        "profiles": list(config_module.COMPUTE_PROFILES.values()),
+    }
+
+
 @app.get("/system/status", dependencies=[Depends(_auth)])
 def system_status(refresh: bool = False) -> dict[str, Any]:
-    """返回显卡显存、RVC 常驻状态与队列概览，供 WebUI 展示与手动释显存。"""
+    """返回显卡显存、算力档位、RVC 常驻状态与队列概览，供 WebUI 展示与切换。"""
+    gpu = _read_gpu_info(force=refresh)
     return {
         "ok": True,
         "version": VERSION,
@@ -230,7 +267,82 @@ def system_status(refresh: bool = False) -> dict[str, Any]:
         "queue": manager._queue.qsize(),  # noqa: SLF001
         "active_job": manager.active_job(),
         "rvc_worker": rvc_worker.POOL.status(),
-        "gpu": _read_gpu_info(force=refresh),
+        "gpu": gpu,
+        "compute": _compute_payload(gpu),
+    }
+
+
+class ComputeProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    profile: Literal["eco", "balanced", "turbo"] = Field(
+        default="eco",
+        description="显卡算力档位：eco（桌面护航 8GB）/ balanced（均衡加速 12-16GB）/ turbo（满血算力 24GB+）",
+    )
+
+
+@app.get("/system/compute", dependencies=[Depends(_auth)])
+def get_compute_profile() -> dict[str, Any]:
+    gpu = _read_gpu_info(force=False)
+    return {"ok": True, "gpu": gpu, **_compute_payload(gpu)}
+
+
+@app.post("/system/compute", dependencies=[Depends(_auth)])
+def set_compute_profile(req: ComputeProfileRequest) -> dict[str, Any]:
+    """切换显卡算力档位（eco / balanced / turbo），立即生效并写入 config.json 持久化。"""
+    try:
+        CFG["compute_profile"] = req.profile
+        saved = config_module.save_config(CFG)
+        gpu = _read_gpu_info(force=False)
+        return {
+            "ok": True,
+            "saved_to": saved,
+            "gpu": gpu,
+            **_compute_payload(gpu),
+        }
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"保存算力档位失败：{exc}") from None
+
+
+class MaintenanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(..., description="是否进入维护冻结模式（拒绝新任务提交并校验全量活跃任务）")
+    reason: str = Field(default="正在更新后端 API", max_length=120)
+    token: str = Field(default="", max_length=64, description="幂等维护令牌（同令牌可续租与解锁）")
+    ttl_seconds: float = Field(default=90.0, ge=10.0, le=300.0, description="维护租约有效期（秒），到期自动失效")
+
+
+@app.post("/system/maintenance", dependencies=[Depends(_auth)])
+def set_system_maintenance(req: MaintenanceRequest) -> dict[str, Any]:
+    """在全局任务/显卡互斥锁内进入或退出带租约的更新维护态，到期自动失效不永久冻结。"""
+    if req.enabled:
+        ok, msg, tok = manager.enter_maintenance(
+            req.reason,
+            token=req.token,
+            ttl_seconds=req.ttl_seconds,
+            studio_busy_fn=STUDIO.is_busy,
+        )
+        if not ok:
+            raise HTTPException(409, msg)
+        return {
+            "ok": True,
+            "maintenance": True,
+            "token": tok,
+            "ttl_seconds": req.ttl_seconds,
+            "version": VERSION,
+            "active_jobs": manager.active_count(),
+            "studio_busy": STUDIO.is_busy(),
+        }
+    unlocked = manager.leave_maintenance(token=req.token)
+    if not unlocked:
+        raise HTTPException(409, "维护令牌不匹配，无法解除其他会话的维护锁")
+    return {
+        "ok": True,
+        "maintenance": False,
+        "version": VERSION,
+        "active_jobs": manager.active_count(),
+        "studio_busy": STUDIO.is_busy(),
     }
 
 
@@ -277,17 +389,20 @@ def sources_search(keyword: str, limit: int = 8, source_hint: str = "auto") -> d
 
 @app.get("/cache/stats", dependencies=[Depends(_auth)])
 def cache_stats() -> dict[str, Any]:
-    """缓存占用统计，供插件 WebUI 展示。"""
+    """缓存占用统计（含常唱曲库统计），供插件 WebUI 展示。"""
     root = Path(CFG["data_dir"])
     try:
+        lib = library_module.summary(root)
         return {
             "ok": True,
             "force_preserves_jobs": True,
             "cache_mb": round(cleanup_module._dir_size(root / "cache") / 1024 / 1024, 1),
+            "pinned_count": int(lib["count"]),
+            "pinned_mb": float(lib["total_mb"]),
             "config": {
                 "enabled": (CFG.get("cleanup") or {}).get("enabled", True),
-                "max_age_days": (CFG.get("cleanup") or {}).get("max_age_days", 7),
-                "max_size_mb": (CFG.get("cleanup") or {}).get("max_size_mb", 2048),
+                "max_age_days": (CFG.get("cleanup") or {}).get("max_age_days", 14),
+                "max_size_mb": (CFG.get("cleanup") or {}).get("max_size_mb", 4096),
                 "keep_jobs": (CFG.get("cleanup") or {}).get("keep_jobs", 30),
             },
         }
@@ -297,10 +412,85 @@ def cache_stats() -> dict[str, Any]:
 
 class CleanupConfigRequest(BaseModel):
     enabled: bool = Field(default=True, description="是否启用自动清理")
-    max_age_days: int = Field(default=7, ge=0, le=3650, description="缓存保留天数，0=不按时间清")
-    max_size_mb: int = Field(default=2048, ge=0, le=102400, description="缓存容量上限 MB，0=不按容量清")
+    max_age_days: int = Field(default=14, ge=0, le=3650, description="缓存保留天数，0=不按时间清")
+    max_size_mb: int = Field(default=4096, ge=0, le=102400, description="缓存容量上限 MB，0=不按容量清")
     keep_jobs: int = Field(default=30, ge=0, le=10000, description="保留任务数，0=不按数量清")
     check_interval_hours: int = Field(default=24, ge=1, le=720, description="自动检查间隔小时")
+
+
+class PinLibraryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(default="", max_length=64, description="要固定到常唱曲库的已完成任务 ID")
+    sep_key: str = Field(default="", max_length=64, description="或直接指定分离缓存键/前缀")
+    title: str = Field(default="", max_length=200)
+    artist: str = Field(default="", max_length=120)
+
+
+@app.get("/library/pinned", dependencies=[Depends(_auth)])
+def list_pinned_library() -> dict[str, Any]:
+    """列出所有常唱曲库（永久保留分离缓存、免清理的曲目）。"""
+    root = Path(CFG["data_dir"])
+    items = library_module.list_pinned(root)
+    active_mb = round(sum(float(x.get("size_mb") or 0) for x in items if x.get("sep_exists")), 1)
+    return {"ok": True, "items": items, "count": sum(1 for x in items if x.get("sep_exists")), "total_mb": active_mb}
+
+
+@app.post("/library/pin", dependencies=[Depends(_auth)])
+def pin_library_item(req: PinLibraryRequest) -> dict[str, Any]:
+    """把指定任务或分离缓存固定到常唱曲库，免受自动/手动缓存清理淘汰。"""
+    root = Path(CFG["data_dir"])
+    sep_key = (req.sep_key or "").strip()
+    title = (req.title or "").strip()
+    artist = (req.artist or "").strip()
+    origin = ""
+    origin_label = ""
+    duration = 0.0
+    job_id = (req.job_id or "").strip()
+    if job_id:
+        job = manager.get(job_id)
+        if job is None:
+            raise HTTPException(404, "任务不存在")
+        meta = job.meta or {}
+        if not sep_key:
+            sep_key = str(meta.get("separation_cache_key") or meta.get("separation_cache_id") or "").strip()
+        if not title:
+            title = str(meta.get("title") or job.spec.get("song") or "").strip()
+        if not artist:
+            artist = str(meta.get("artist") or "").strip()
+        origin = str(meta.get("origin") or "").strip()
+        origin_label = str(meta.get("origin_label") or origin).strip()
+        duration = float(meta.get("duration") or 0.0)
+    if not sep_key:
+        raise HTTPException(400, "缺少分离缓存标识（请传入已完成的任务 ID 或 sep_key）")
+    c_lock = getattr(manager, "cache_lock", None)
+    ctx = c_lock if c_lock is not None else contextlib.nullcontext()
+    try:
+        with ctx:
+            item = library_module.pin(
+                root,
+                sep_key,
+                title=title,
+                artist=artist,
+                origin=origin,
+                origin_label=origin_label,
+                duration=duration,
+                job_id=job_id,
+            )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, "item": item}
+
+
+@app.delete("/library/pin/{target}", dependencies=[Depends(_auth)])
+def unpin_library_item(target: str) -> dict[str, Any]:
+    """取消常唱曲库锁定（不会立即删除硬盘文件，仅恢复正常缓存清理策略）。"""
+    root = Path(CFG["data_dir"])
+    c_lock = getattr(manager, "cache_lock", None)
+    ctx = c_lock if c_lock is not None else contextlib.nullcontext()
+    with ctx:
+        removed, key = library_module.unpin(root, target)
+    return {"ok": True, "removed": removed, "sep_key": key}
 
 
 @app.post("/cache/config", dependencies=[Depends(_auth)])
@@ -323,13 +513,21 @@ def cache_clean(req: CleanRequest | None = None) -> dict[str, Any]:
     """触发缓存清理。默认按配置阈值；force=true 强制清空全部缓存。"""
     try:
         root = Path(CFG["data_dir"])
-        # 与定时清理共用 skip 逻辑：运行中和排队中的任务都不能删
+        # 与定时清理共用 skip 与实时租约锁：运行中/排队中任务及新登记租约都不能删
         skip = cleanup_module.collect_skip_ids(manager)
+        skip_cache = cleanup_module.collect_skip_cache_tokens(manager)
+        c_lock = getattr(manager, "cache_lock", None)
+        t_getter = getattr(manager, "active_cache_tokens", None)
         if req and req.force:
-            res = cleanup_module.clean_all(root, skip_names=skip, on_job_removed=manager.forget_many)
+            res = cleanup_module.clean_all(
+                root, skip_names=skip, on_job_removed=manager.forget_many,
+                skip_cache_tokens=skip_cache, cache_lock=c_lock, active_tokens_getter=t_getter,
+            )
         else:
-            res = cleanup_module.clean(root, CFG.get("cleanup") or {},
-                                       skip_names=skip, on_job_removed=manager.forget_many)
+            res = cleanup_module.clean(
+                root, CFG.get("cleanup") or {}, skip_names=skip, on_job_removed=manager.forget_many,
+                skip_cache_tokens=skip_cache, cache_lock=c_lock, active_tokens_getter=t_getter,
+            )
         return {"ok": True, **res}
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"清理失败：{exc}") from None
@@ -444,8 +642,10 @@ def _cut_target_impl(req: "CutTargetRequest") -> dict[str, Any]:
     sep = cfg["separate"]
     ffmpeg = cfg["mix"].get("ffmpeg", "ffmpeg")
 
-    work = Path("/root/datasets/_cut") / src.stem
-    work.mkdir(parents=True, exist_ok=True)
+    # 按来源内容摘要隔离目录，避免不同来源同名文件互相覆写
+    src_sha = pipeline._sha256_file(src)[:16]  # noqa: SLF001
+    safe_stem = re.sub(r"[^\w\-\u4e00-\u9fff]+", "_", src.stem).strip("_")[:48] or "audio"
+    work = Path(cfg["data_dir"]).expanduser() / "_cut" / f"{safe_stem}-{src_sha}"
 
     def _run(cmd: list[str], timeout: int = 1800) -> subprocess.CompletedProcess:
         # errors="replace" 是必须的：ffmpeg -i 会打印 ID3 里的原始字节，
@@ -453,28 +653,52 @@ def _cut_target_impl(req: "CutTargetRequest") -> dict[str, Any]:
         return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
                               timeout=timeout, check=False)
 
-    # 1) 统一转 44.1k 双声道 wav（demucs 对 m4a 敏感）
-    wav = work / "input.wav"
-    if req.force or not wav.exists():
-        proc = _run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                     "-i", str(src), "-ar", "44100", "-ac", "2", str(wav)])
-        if proc.returncode != 0 or not wav.exists():
-            raise HTTPException(500, f"转码失败: {(proc.stderr or '')[-300:]}")
-
-    # 2) 分离人声（已有就复用）
+    # 先检查是否可直接命中已有完整分离成果（不占 GPU、不写任何共享输入文件）
     vocals = None
-    try:
-        vocals, _ = pipeline._find_vocals(work)  # noqa: SLF001
-    except pipeline.PipelineError:
-        vocals = None
-    if req.force or vocals is None:
-        cmd = pipeline._build_sep_cmd(sep, audio=wav, out_dir=work)  # noqa: SLF001
-        # 必须用 shlex.split：命令模板里的路径带引号，str.split() 会把引号当成字符
-        proc = _run(shlex.split(cmd) if isinstance(cmd, str) else cmd)
+    if not req.force and work.is_dir():
         try:
             vocals, _ = pipeline._find_vocals(work)  # noqa: SLF001
         except pipeline.PipelineError:
-            raise HTTPException(500, f"分离失败: {(proc.stderr or '')[-300:]}") from None
+            vocals = None
+
+    if req.force or vocals is None:
+        # 在触碰任何共享文件之前完成 GPU 准入占槽；被拒 409 绝不改写活动任务输入
+        with manager.gpu_lock:
+            if STUDIO.is_busy() or not manager.try_acquire_external_gpu():
+                raise HTTPException(409, "显卡正在执行翻唱或工坊任务，请稍后再执行人声裁切")
+        req_dir = Path(cfg["data_dir"]).expanduser() / "_cut" / f".req-{uuid.uuid4().hex[:12]}"
+        try:
+            req_dir.mkdir(parents=True, exist_ok=True)
+            wav = req_dir / "input.wav"
+            proc = _run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                         "-i", str(src), "-ar", "44100", "-ac", "2", str(wav)])
+            if proc.returncode != 0 or not wav.exists():
+                raise HTTPException(500, f"转码失败: {(proc.stderr or '')[-300:]}")
+            cmd = pipeline._build_sep_cmd(sep, audio=wav, out_dir=req_dir)  # noqa: SLF001
+            proc = _run(shlex.split(cmd) if isinstance(cmd, str) else cmd)
+            try:
+                found_v, found_i = pipeline._find_vocals(req_dir)  # noqa: SLF001
+            except pipeline.PipelineError:
+                raise HTTPException(500, f"分离失败: {(proc.stderr or '')[-300:]}") from None
+            work.mkdir(parents=True, exist_ok=True)
+            dst_v = work / "vocals.wav"
+            dst_i = work / "no_vocals.wav"
+            tmp_v = work / f".vocals.{uuid.uuid4().hex}.tmp"
+            tmp_i = work / f".no_vocals.{uuid.uuid4().hex}.tmp"
+            try:
+                shutil.copyfile(found_v, tmp_v)
+                shutil.copyfile(found_i, tmp_i)
+                os.replace(tmp_v, dst_v)
+                os.replace(tmp_i, dst_i)
+            finally:
+                for p in (tmp_v, tmp_i):
+                    with contextlib.suppress(OSError):
+                        p.unlink(missing_ok=True)
+            vocals = dst_v
+        finally:
+            manager.release_external_gpu()
+            shutil.rmtree(req_dir, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
 
     # 3) 定位起点：手动指定优先，否则用人声轨找第一个开口点
     if req.start is not None:
@@ -522,7 +746,10 @@ def _cut_target_impl(req: "CutTargetRequest") -> dict[str, Any]:
 
 @app.get("/models")
 async def list_models() -> dict[str, Any]:
-    """列出可用的音色权重，供工作室页面切换。"""
+    return _discover_models()
+
+
+def _discover_models() -> dict[str, Any]:
     cfg = CFG
     rvc = cfg["rvc"]
     items: list[dict[str, Any]] = []
@@ -540,10 +767,21 @@ async def list_models() -> dict[str, Any]:
     })
 
     root = Path(rvc.get("models_dir") or "").expanduser()
-    if root.is_dir():
-        for sub in sorted(root.iterdir()):
+    if rvc.get("models_dir") and root.is_dir():
+        dirs = [p for p in sorted(root.iterdir()) if p.name != studio_module.UPLOAD_FOLDER]
+        managed = studio_module.upload_root(cfg)
+        if managed.is_dir():
+            for p in sorted(managed.iterdir()):
+                try:
+                    studio_module.upload_folder(cfg, p.name)
+                    studio_module.upload_files(p)
+                except (ValueError, OSError):
+                    continue
+                dirs.append(p)
+        for sub in dirs:
             if not sub.is_dir():
                 continue
+            model_id = f"upload:{sub.name}" if sub.parent == managed else sub.name
             idxs = sorted(sub.glob("*.index"))
             index_path = str(idxs[0]) if idxs else ""
 
@@ -568,7 +806,7 @@ async def list_models() -> dict[str, Any]:
                     best = custom_pths[0]
                     tag = "外部导入" if index_path else "外部导入 · 无索引"
                     items.append({
-                        "id": f"{sub.name}-custom",
+                        "id": f"{model_id}-custom",
                         "label": f"{sub.name}（{tag}）",
                         "model": str(best),
                         "index": index_path,
@@ -590,7 +828,7 @@ async def list_models() -> dict[str, Any]:
             last_epoch = points[-1][0] if points else 0
             for epoch, f in points:
                 items.append({
-                    "id": f"{sub.name}-{epoch}e",
+                    "id": f"{model_id}-{epoch}e",
                     "label": f"{sub.name} · {epoch} 轮",
                     "model": str(f),
                     "index": index_path,
@@ -636,21 +874,158 @@ async def upload_model_file(
     model_name: str = "custom-voice",
     filename: str = "model.pth",
 ) -> dict[str, Any]:
-    """浏览器直传 .pth / .index / .zip 模型文件（无插件 IPC 体积限制）。"""
-    raw = await request.body()
-    if not raw:
-        raise HTTPException(400, "上传文件为空")
-    if len(raw) > 600 * 1024 * 1024:
+    """浏览器流式直传 .pth / .index / .zip 模型文件（边读边限流落临时盘，不阻塞事件循环）。"""
+    max_bytes = 600 * 1024 * 1024
+    length_hdr = request.headers.get("content-length")
+    if length_hdr is not None and length_hdr.isdigit() and int(length_hdr) > max_bytes:
         raise HTTPException(413, "单个文件不能超过 600 MB")
+
+    staging_root = Path(CFG["data_dir"]).expanduser() / "_model_uploads"
+    staging_root.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    total = 0
     try:
-        return studio_module.save_uploaded_model_file(
-            CFG,
-            model_name=model_name,
-            filename=filename,
-            raw=raw,
-        )
+        with tempfile.NamedTemporaryFile(dir=staging_root, prefix=".upload-", suffix=".tmp", delete=False) as stage:
+            tmp_path = Path(stage.name)
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(413, "单个文件不能超过 600 MB")
+                stage.write(chunk)
+        if total == 0:
+            raise HTTPException(400, "上传文件为空")
+
+        def _commit_upload() -> dict[str, Any]:
+            assert tmp_path is not None
+            raw = tmp_path.read_bytes()
+            with manager._lock:
+                folder = studio_module.upload_folder(CFG, model_name or Path(filename).stem)
+                if folder.is_dir():
+                    reason = _upload_protection(folder, studio_module.upload_files(folder))
+                    if reason:
+                        raise HTTPException(409, reason)
+                return studio_module.save_uploaded_model_file(
+                    CFG, model_name=model_name, filename=filename, raw=raw,
+                )
+
+        return await asyncio.to_thread(_commit_upload)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+
+def _upload_protection(folder, files):
+    defaults = CFG['rvc']
+    targets = {f.resolve() for f in files}
+
+    def references(voice):
+        for key in ('model', 'index'):
+            if voice.get(key):
+                path = Path(voice[key]).expanduser().resolve()
+                if path in targets or (folder is not None and folder in path.parents):
+                    return True
+        return False
+
+    if references(defaults):
+        return '默认权重或索引'
+    for job in manager._jobs.values():  # 调用方持有任务锁
+        if job.status in ('queued', 'running') and references(job.spec.get('voice') or {}):
+            return '排队或运行中的翻唱任务正在使用'
+    worker = rvc_worker.POOL.status()
+    if worker['busy'] or any(f.name.casefold() == worker['loaded_model'].casefold() for f in files):
+        return '推理工作进程正在使用或仍驻留该权重'
+    if STUDIO.is_busy():
+        return '工坊任务进行中'
+    return ''
+
+
+def _explicit_model_root():
+    # load_config 会补入默认目录；只有配置文件明确授权的目录可用于删除。
+    try:
+        raw = json.loads(Path(CFG['_config_path']).read_text(encoding='utf-8-sig'))
+        value = raw.get('rvc', {}).get('models_dir')
+        if value and value == CFG['rvc'].get('models_dir'):
+            return Path(value).expanduser().absolute()
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        pass
+    return None
+
+
+def _file_stamp(path, root, suffix):
+    if not root or root not in path.parents or path.resolve(strict=True) != path:
+        return None
+    info = path.lstat()
+    if path.suffix.lower() == suffix and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return None
+
+
+def _management_rows():
+    items = _discover_models()['models']
+    root = _explicit_model_root()
+    index_users = {}
+    for item in items:
+        if item['index']:
+            key = Path(item['index']).resolve()
+            index_users[key] = index_users.get(key, 0) + 1
+    for item in items:
+        weight = Path(item['model']).absolute()
+        identity = ('default:' if item['id'] == 'default' else 'weight:') + os.path.normcase(str(weight))
+        model_id = hashlib.sha256(os.fsencode(identity)).hexdigest()
+        files = {}
+        reason = ''
+        index = Path(item['index']).absolute() if item['index'] else None
+        try:
+            stamp = _file_stamp(weight, root, '.pth') if item['id'] != 'default' else None
+            if item['id'] == 'default':
+                reason = '配置的默认音色'
+            elif not stamp:
+                reason = '仅可删除显式配置模型库内的普通权重文件'
+            else:
+                files[weight] = stamp
+                # 发现逻辑可能隐藏旧权重。仅在目录恰好只有这一对时认定独占。
+                if (index and index_users[index.resolve()] == 1
+                        and set(weight.parent.iterdir()) == {weight, index}):
+                    index_stamp = _file_stamp(index, root, '.index')
+                    if index_stamp:
+                        files[index] = index_stamp
+                reason = _upload_protection(None, files)
+        except (OSError, ValueError, RuntimeError):
+            reason = '文件不可用或无法核实归属'
+        plan = [(str(path), stamp) for path, stamp in files.items()]
+        token = hashlib.sha256(json.dumps([model_id, plan]).encode()).hexdigest()
+        yield {'id': model_id, 'name': item['label'], 'model': str(weight),
+               'files': [p for p, _ in plan], 'protected': reason, 'confirm': token,
+               'retained_index': str(index) if index and index not in files else ''}
+
+
+@app.get('/models/uploads', dependencies=[Depends(_auth)])
+def uploaded_models():
+    with manager._lock:
+        return {'models': list(_management_rows())}
+
+
+@app.delete('/models/uploads/{model_id}', dependencies=[Depends(_auth)])
+def delete_upload(model_id: str, confirm: str):
+    with manager._lock:
+        row = next((r for r in _management_rows() if r['id'] == model_id), None)
+        if not row:
+            raise HTTPException(404, '模型已不存在')
+        if row['protected']:
+            raise HTTPException(409, row['protected'])
+        if confirm != row['confirm']:
+            raise HTTPException(409, '待删除文件已变化，请刷新后重新确认')
+        try:
+            for filename in row['files']:
+                Path(filename).unlink()
+        except OSError as exc:
+            raise HTTPException(409, '文件删除未完成，请刷新核对') from exc
+        return {'ok': True, 'files': row['files']}
 
 
 @app.get("/capabilities")
@@ -666,6 +1041,7 @@ def capabilities() -> dict[str, Any]:
             "volume_envelope": CFG["rvc"].get("volume_envelope"),
             "f0_method": CFG["rvc"].get("f0_method"),
         },
+        "tuning": {"comparison": True, "pitch_modes": True, "mix_profiles": True},
         "separate": CFG["separate"].get("model"),
         "source": CFG["source"].get("provider"),
         "limits": CFG["limits"],
@@ -674,13 +1050,21 @@ def capabilities() -> dict[str, Any]:
 
 @app.post("/cover", status_code=202, dependencies=[Depends(_auth)])
 def create_cover(req: CoverRequest) -> JSONResponse:
-    if STUDIO.is_busy():
-        raise HTTPException(409, "干声工坊正在占用显卡（分离或训练中），请等待完成或先停止工坊任务")
     spec = req.model_dump()
-    try:
-        job = UPLOADS.submit(spec) if req.upload_id else manager.submit(spec)
-    except RuntimeError as exc:
-        raise HTTPException(503, str(exc)) from exc
+    with manager.gpu_lock:
+        maint, m_reason = manager.is_maintenance()
+        if maint:
+            raise HTTPException(503, f"服务正在更新维护中（{m_reason or '请稍候'}），暂不接收新任务")
+        if STUDIO.is_busy():
+            raise HTTPException(409, "干声工坊正在占用显卡（分离或训练中），请等待完成或先停止工坊任务")
+        if manager.is_external_gpu_busy():
+            raise HTTPException(409, "人声裁切工具正在占用显卡，请稍后再点歌")
+        try:
+            job = UPLOADS.submit(spec) if req.upload_id else manager.submit(spec)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
     payload = job.to_dict()
     payload["queue_position"] = job.meta.get("queue_position", 1)
     payload["eta_seconds"] = _eta(job.meta.get("queue_position", 1))
@@ -689,7 +1073,33 @@ def create_cover(req: CoverRequest) -> JSONResponse:
 
 @app.get("/jobs", dependencies=[Depends(_auth)])
 def list_jobs(limit: int = 20) -> dict[str, Any]:
-    return {"jobs": manager.list_jobs(limit=max(1, min(limit, 100)))}
+    rows = manager.list_jobs(limit=max(1, min(limit, 100)))
+    root = Path(CFG["data_dir"])
+    pinned_keys = library_module.pinned_tokens(root)
+    sep_root = root / "cache" / "sep"
+    sep_names = (
+        [
+            p.name.lower() for p in sep_root.iterdir()
+            if p.is_dir() and library_module._HEX_RE.fullmatch(p.name.lower())
+        ]
+        if sep_root.is_dir()
+        else []
+    )
+    for row in rows:
+        meta = row.get("meta") or {}
+        sep_key = str(meta.get("separation_cache_key") or meta.get("separation_cache_id") or "").strip().lower()
+        is_pinned = False
+        if sep_key:
+            is_pinned = (sep_key in pinned_keys) or any(k.startswith(sep_key) for k in pinned_keys)
+        if not is_pinned and row.get("id"):
+            is_pinned = library_module.is_pinned(root, job_id=str(row["id"]))
+        row["pinned"] = is_pinned
+        row["can_pin"] = bool(
+            row.get("status") == "done"
+            and sep_key
+            and (is_pinned or library_module.is_sep_pinnable(root, sep_key, _dir_names=sep_names))
+        )
+    return {"jobs": rows}
 
 
 @app.get("/jobs/{job_id}", dependencies=[Depends(_auth)])
@@ -711,6 +1121,8 @@ def cancel_job(job_id: str) -> dict[str, Any]:
 @app.get("/jobs/{job_id}/voice-info", dependencies=[Depends(_auth)])
 def voice_info(job_id: str, seconds: int = 60) -> dict[str, Any]:
     """返回这首歌能切成几段语音条（QQ 单条限约 60 秒）。"""
+    if not 1 <= seconds <= 60:
+        raise HTTPException(422, "seconds 必须在 1 到 60 之间")
     job = manager.get(job_id)
     if job is None:
         raise HTTPException(404, "任务不存在")
@@ -722,16 +1134,22 @@ def voice_info(job_id: str, seconds: int = 60) -> dict[str, Any]:
     ffmpeg = cfg["mix"].get("ffmpeg", "ffmpeg")
     proc = subprocess.run([ffmpeg, "-hide_banner", "-i", str(path)],
                           capture_output=True, text=True, errors="replace", check=False)
-    duration = int(pipeline.parse_duration_text(proc.stderr or ""))
+    duration = float(pipeline.parse_duration_text(proc.stderr or ""))
     if not duration:
         raise HTTPException(500, "无法读取音频时长")
-    parts = max(1, -(-duration // seconds))
+    import math
+    full_parts = int(duration // seconds)
+    rem = duration - full_parts * seconds
+    # 尾音不足 2 秒不单独切新段（避免 MP3 60.06s 帧对齐多出 0.06s / 1.9KB 无法播放的空尾段）
+    parts = max(1, full_parts + (1 if rem >= 2.0 else 0))
     return {"job_id": job_id, "duration": duration, "seconds": seconds, "parts": parts}
 
 
 @app.get("/jobs/{job_id}/voice-part/{index}", dependencies=[Depends(_auth)])
 def voice_part(job_id: str, index: int, seconds: int = 60, for_qq: int = 0) -> FileResponse:
     """第 index 段语音条（从 0 开始）。for_qq=1 时启用 QQ SILK v3 防忽大忽小专调母带（24kHz 单声道防 AGC 抽吸）。"""
+    if index < 0 or not 1 <= seconds <= 60:
+        raise HTTPException(422, "index 必须非负，seconds 必须在 1 到 60 之间")
     job = manager.get(job_id)
     if job is None:
         raise HTTPException(404, "任务不存在")
@@ -744,13 +1162,16 @@ def voice_part(job_id: str, index: int, seconds: int = 60, for_qq: int = 0) -> F
     cfg = CFG
     mix = cfg["mix"]
     ffmpeg = mix.get("ffmpeg", "ffmpeg")
+    src = _prefer_tuning_master(Path(src))
     start = index * seconds
+    source_stat = Path(src).stat()
+    source_version = f"{source_stat.st_mtime_ns}_{source_stat.st_size}"
 
     if for_qq:
         # QQ 语音条底层会被转码为 24kHz 单声道 SILK v3 并叠加客户端语音 AGC：
         # 提前做好干净单声道合轨 + 85Hz 高通去低频轰鸣 + 11.2kHz 低通匹配 SILK 奈奎斯特
-        # + 留出 -2.8 dBFS 安全余量（约 -14.8 LUFS），彻底消除 QQ 语音条“时大时小”抽吸感
-        dest = Path(src).parent / f"cover_voice_{index:02d}_qq24k_v2.mp3"
+        # 采样峰值余量不等于 LUFS；QQ 转码后的响度和抽吸仍需实测。
+        dest = Path(src).parent / f"cover_voice_{index:02d}_{seconds}s_{source_version}_qq24k_v3.mp3"
         if not dest.exists():
             qq_af = (
                 "pan=mono|c0=0.5*c0+0.5*c1,"
@@ -758,31 +1179,80 @@ def voice_part(job_id: str, index: int, seconds: int = 60, for_qq: int = 0) -> F
                 "volume=-2.0dB,"
                 "alimiter=limit=0.74:level=disabled:attack=8:release=120"
             )
-            proc = subprocess.run(
+            proc = _atomic_audio_run(
                 [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
                  "-ss", str(start), "-t", str(seconds), "-i", str(src),
                  "-af", qq_af, "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "128k", str(dest)],
                 capture_output=True, text=True, errors="replace", check=False,
             )
-            if proc.returncode != 0 or not dest.exists():
+            if proc.returncode != 0 or not dest.exists() or dest.stat().st_size < 4096:
+                dest.unlink(missing_ok=True)
                 raise HTTPException(404, f"片段 {index} 不存在（可能超出结尾）")
         return FileResponse(dest, media_type="audio/mpeg", filename=f"{job_id}-{index}.mp3")
 
     sr = int(mix.get("voice_sample_rate", 44100))
     ch = int(mix.get("voice_channels", 2))
     bitrate = str(mix.get("voice_bitrate", "192k"))
-    dest = Path(src).parent / f"cover_voice_{index:02d}_{bitrate}_{ch}ch.mp3"
+    dest = Path(src).parent / f"cover_voice_{index:02d}_{seconds}s_{source_version}_{sr}_{bitrate}_{ch}ch_v3.mp3"
 
     if not dest.exists():
-        proc = subprocess.run(
+        proc = _atomic_audio_run(
             [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
              "-ss", str(start), "-t", str(seconds), "-i", str(src),
              "-ac", str(ch), "-ar", str(sr), "-c:a", "libmp3lame", "-b:a", bitrate, str(dest)],
             capture_output=True, text=True, errors="replace", check=False,
         )
-        if proc.returncode != 0 or not dest.exists():
+        if proc.returncode != 0 or not dest.exists() or dest.stat().st_size < 4096:
+            dest.unlink(missing_ok=True)
             raise HTTPException(404, f"片段 {index} 不存在（可能超出结尾）")
     return FileResponse(dest, media_type="audio/mpeg", filename=f"{job_id}-{index}.mp3")
+
+
+class _PathLock:
+    """支持弱引用的路径锁包装，避免锁表淘汰拆散同一目标的并发互斥。"""
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> "_PathLock":
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self._lock.release()
+
+
+_AUDIO_LOCKS_GUARD = threading.Lock()
+_AUDIO_ENCODE_LOCKS: "weakref.WeakValueDictionary[str, _PathLock]" = weakref.WeakValueDictionary()
+
+
+def _audio_lock_for(dest: Path) -> _PathLock:
+    key = str(dest.resolve())
+    with _AUDIO_LOCKS_GUARD:
+        lock = _AUDIO_ENCODE_LOCKS.get(key)
+        if lock is None:
+            lock = _PathLock()
+            _AUDIO_ENCODE_LOCKS[key] = lock
+        return lock
+
+
+def _atomic_audio_run(command, **kwargs):
+    """合并同目标文件的并发编码，消除 Windows 下并发覆盖正被读取文件导致的 WinError 5。"""
+    dest = Path(command[-1])
+    lock = _audio_lock_for(dest)
+    with lock:
+        if dest.is_file() and dest.stat().st_size > 0:
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        temp = dest.with_name(f".{dest.stem}.{uuid.uuid4().hex}.tmp{dest.suffix}")
+        try:
+            proc = subprocess.run([*command[:-1], str(temp)], timeout=120, **kwargs)
+            if proc.returncode == 0 and temp.is_file() and temp.stat().st_size:
+                if not (dest.is_file() and dest.stat().st_size > 0):
+                    temp.replace(dest)
+            return proc
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 @app.get("/jobs/{job_id}/highlight", dependencies=[Depends(_auth)])
@@ -799,7 +1269,7 @@ def get_highlight_clip(job_id: str, seconds: int = 58, vocals_only: int = 0, for
         raise HTTPException(404, "音频文件已丢失")
 
     want_acapella = bool(vocals_only)
-    src = full_path
+    src = _prefer_tuning_master(full_path)
     is_acapella = False
     if want_acapella:
         for cand in (full_path.parent / "rvc_vocals.mp3", full_path.parent / "rvc_vocals.wav"):
@@ -825,11 +1295,13 @@ def get_highlight_clip(job_id: str, seconds: int = 58, vocals_only: int = 0, for
         start = max(0.0, dur - seconds)
     actual_len = min(float(seconds), max(1.0, dur - start)) if dur > 0 else float(seconds)
 
+    source_stat = src.stat()
+    source_version = f"{source_stat.st_mtime_ns}_{source_stat.st_size}_{start:.2f}_{actual_len:.2f}"
     fade_out_st = max(0.5, round(actual_len - 0.7, 2))
     fade_af = f"afade=t=in:st=0:d=0.35,afade=t=out:st={fade_out_st}:d=0.7"
     if for_qq:
         tag = f"hl_{seconds}s_{'voc' if is_acapella else 'mix'}_qq24k_v2"
-        dest = full_path.parent / f"{tag}.mp3"
+        dest = full_path.parent / f"{tag}_{source_version}.mp3"
         if not dest.exists():
             gain = "0dB" if is_acapella else "-2.0dB"
             af = (
@@ -839,7 +1311,7 @@ def get_highlight_clip(job_id: str, seconds: int = 58, vocals_only: int = 0, for
                 f"alimiter=limit=0.74:level=disabled:attack=8:release=120,"
                 f"{fade_af}"
             )
-            proc = subprocess.run(
+            proc = _atomic_audio_run(
                 [
                     ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
                     "-ss", f"{start:.2f}", "-t", f"{actual_len:.2f}", "-i", str(src),
@@ -855,9 +1327,9 @@ def get_highlight_clip(job_id: str, seconds: int = 58, vocals_only: int = 0, for
         ch = int(mix.get("voice_channels", 2))
         bitrate = str(mix.get("voice_bitrate", "192k"))
         tag = f"hl_{seconds}s_{'voc' if is_acapella else 'mix'}_{sr}_{ch}ch_{bitrate}"
-        dest = full_path.parent / f"{tag}.mp3"
+        dest = full_path.parent / f"{tag}_{source_version}.mp3"
         if not dest.exists():
-            proc = subprocess.run(
+            proc = _atomic_audio_run(
                 [
                     ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
                     "-ss", f"{start:.2f}", "-t", f"{actual_len:.2f}", "-i", str(src),
@@ -912,6 +1384,128 @@ def get_audio(job_id: str) -> FileResponse:
     )
 
 
+_COMPARISON_SLOTS = BoundedSemaphore(1)
+_QQ_FILTER = "aformat=channel_layouts=stereo,pan=mono|c0=0.5*c0+0.5*c1,highpass=f=85,lowpass=f=11200"
+_QQ_AUDITION_FILTERS = {
+    "qq": f"{_QQ_FILTER},volume=-2.0dB,alimiter=limit=0.74:level=disabled:attack=8:release=120",
+    "qq_soft": f"{_QQ_FILTER},acompressor=threshold=-15dB:ratio=1.4:attack=22:release=160,"
+               "volume=-2.0dB,alimiter=limit=0.72:level=disabled:attack=8:release=120:latency=1",
+}
+
+
+def _prefer_tuning_master(path: Path) -> Path:
+    master = path.parent / "tuning_master.wav"
+    return master if master.is_file() else path
+
+
+def _comparison_inputs(job_id: str, start_ms: int, seconds: int) -> tuple[str, Path, Path, dict[str, Path], dict[str, float], float, Path, str]:
+    job = manager.get(job_id)
+    if job is None:
+        raise HTTPException(404, "任务不存在")
+    if job.status != "done":
+        raise HTTPException(409, "音频未就绪")
+    mix = manager.audio_path(job)
+    if mix is None:
+        raise HTTPException(404, "音频文件已丢失")
+    parent = mix.parent
+    ffmpeg = CFG["mix"].get("ffmpeg", "ffmpeg")
+    start = start_ms / 1000
+    duration = pipeline._probe_duration(mix, CFG["mix"].get("ffprobe", "ffprobe"))
+    if not duration or start >= duration:
+        raise HTTPException(422, "起点超出作品时长")
+    workspace = parent / "comparison"
+    candidates = (parent / "preview_input.wav", parent / "comparison_input.wav", parent / "input.wav")
+    input_audio = next((candidate for candidate in candidates if candidate.is_file()), candidates[-1])
+    # Older previews with no recorded offset may not align with their whole-song input.
+    if job.meta.get("preview_seconds") and "comparison_input_offset" not in job.meta and input_audio.name == "input.wav":
+        input_audio = None
+    tracks = {"separated": parent / "comparison_vocals.wav", "dry": parent / "rvc_vocals.wav", "mix": mix}
+    if not tracks["dry"].is_file():
+        tracks["dry"] = parent / "rvc_vocals.mp3"
+    if input_audio:
+        tracks["input"] = input_audio
+    offsets = {"input": float(job.meta.get("comparison_input_offset") or 0)}
+    source = _prefer_tuning_master(mix)
+    stat_info = source.stat()
+    identity = f"{stat_info.st_mtime_ns}-{stat_info.st_size}"
+    return ffmpeg, mix, workspace, tracks, offsets, start, source, identity
+
+
+def _peek_cached_comparison(job_id: str, start_ms: int, seconds: int) -> dict | None:
+    ffmpeg, _, workspace, tracks, offsets, start, _, identity = _comparison_inputs(job_id, start_ms, seconds)
+    if not workspace.is_dir():
+        return None
+    for name in _QQ_AUDITION_FILTERS:
+        encoded = workspace / f"{name}-v1-{identity}-{start_ms}-{seconds}.mp3"
+        if not encoded.is_file():
+            return None
+        tracks[name] = encoded
+        offsets[name] = -start
+    return peek_comparison(ffmpeg, tracks, workspace, start, seconds, offsets=offsets)
+
+
+def _comparison(job_id: str, start_ms: int, seconds: int, *, include_metrics: bool) -> dict:
+    ffmpeg, mix, workspace, tracks, offsets, start, source, identity = _comparison_inputs(job_id, start_ms, seconds)
+    workspace.mkdir(exist_ok=True)
+    for name, audio_filter in _QQ_AUDITION_FILTERS.items():
+        encoded = workspace / f"{name}-v1-{identity}-{start_ms}-{seconds}.mp3"
+        if not encoded.is_file():
+            result = _atomic_audio_run(
+                [ffmpeg, "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", str(seconds), "-i", str(source),
+                 "-af", audio_filter, "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "128k", str(encoded)],
+                capture_output=True, check=False,
+            )
+            if result.returncode or not encoded.is_file():
+                continue
+        tracks[name] = encoded
+        offsets[name] = -start
+    comparison = prepare_comparison(ffmpeg, tracks, workspace, start, seconds, offsets=offsets)
+    if include_metrics:
+        comparison["metrics"] = {"mix": measure_audio(ffmpeg, mix), "mix_mono": measure_audio(ffmpeg, mix, mono=True)}
+        for name in _QQ_AUDITION_FILTERS:
+            if name in tracks:
+                comparison["metrics"][name] = measure_audio(ffmpeg, tracks[name])
+    return comparison
+
+
+@app.get("/jobs/{job_id}/comparison", dependencies=[Depends(_auth)])
+def tuning_comparison(job_id: str, start_ms: int = Query(default=0, ge=0, le=3_600_000),
+                      seconds: int = Query(default=8, ge=5, le=15)) -> dict:
+    if not _COMPARISON_SLOTS.acquire(blocking=False):
+        raise HTTPException(429, "试听片段正在准备，请稍后再试")
+    try:
+        result = _comparison(job_id, start_ms, seconds, include_metrics=True)
+    finally:
+        _COMPARISON_SLOTS.release()
+    return {
+        "ok": result["state"] != "unavailable", "start": result["start"], "seconds": result["seconds"],
+        "tracks": {name: {key: value for key, value in item.items() if key != "path"}
+                   for name, item in result["tracks"].items()}, "metrics": result["metrics"],
+    }
+
+
+@app.get("/jobs/{job_id}/comparison/{track}", dependencies=[Depends(_auth)])
+def tuning_comparison_audio(job_id: str, track: Literal["input", "separated", "dry", "mix", "qq", "qq_soft"],
+                            start_ms: int = Query(default=0, ge=0, le=3_600_000),
+                            seconds: int = Query(default=8, ge=5, le=15)) -> FileResponse:
+    # 缓存已就绪时直接零阻塞返回，避免并发拉取多轨音轨误触 429
+    cached = _peek_cached_comparison(job_id, start_ms, seconds)
+    if cached is not None:
+        file = cached["tracks"].get(track, {}).get("path")
+        if file:
+            return FileResponse(file, media_type="audio/wav")
+    if not _COMPARISON_SLOTS.acquire(blocking=False):
+        raise HTTPException(429, "试听片段正在准备，请稍后再试")
+    try:
+        result = _comparison(job_id, start_ms, seconds, include_metrics=False)
+    finally:
+        _COMPARISON_SLOTS.release()
+    file = result["tracks"].get(track, {}).get("path")
+    if not file:
+        raise HTTPException(404, "该试听轨不可用")
+    return FileResponse(file, media_type="audio/wav")
+
+
 class StudioSeparateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -960,33 +1554,41 @@ async def studio_upload(
 
 @app.post("/studio/separate", dependencies=[Depends(_auth)])
 def studio_separate(req: StudioSeparateRequest) -> JSONResponse:
-    if manager.active_job() is not None:
-        raise HTTPException(409, "当前有翻唱任务正在占用显卡，请稍后再提取干声")
-    try:
-        task = STUDIO.start_separate(dataset_name=req.dataset, source_input=req.source)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    with manager.gpu_lock:
+        maint, m_reason = manager.is_maintenance()
+        if maint:
+            raise HTTPException(503, f"服务正在更新维护中（{m_reason or '请稍候'}），暂不接收工坊任务")
+        if manager.has_pending_or_active():
+            raise HTTPException(409, "当前有翻唱任务正在运行或排队占用显卡，请稍后再提取干声")
+        try:
+            task = STUDIO.start_separate(dataset_name=req.dataset, source_input=req.source)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
     return JSONResponse(task, status_code=202)
 
 
 @app.post("/studio/train", dependencies=[Depends(_auth)])
 def studio_train(req: StudioTrainRequest) -> JSONResponse:
-    if manager.active_job() is not None:
-        raise HTTPException(409, "当前有翻唱任务正在占用显卡，请等待完成后再开始训练")
-    try:
-        task = STUDIO.start_train(
-            model_name=req.model_name,
-            dataset_path=req.dataset,
-            profile=req.profile,
-            epochs=req.epochs,
-            batch_size=req.batch_size,
-        )
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    with manager.gpu_lock:
+        maint, m_reason = manager.is_maintenance()
+        if maint:
+            raise HTTPException(503, f"服务正在更新维护中（{m_reason or '请稍候'}），暂不接收训练任务")
+        if manager.has_pending_or_active():
+            raise HTTPException(409, "当前有翻唱任务正在运行或排队占用显卡，请等待完成后再开始训练")
+        try:
+            task = STUDIO.start_train(
+                model_name=req.model_name,
+                dataset_path=req.dataset,
+                profile=req.profile,
+                epochs=req.epochs,
+                batch_size=req.batch_size,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
     return JSONResponse(task, status_code=202)
 
 
@@ -1008,12 +1610,16 @@ def studio_inspect(req: StudioDatasetRequest) -> dict[str, Any]:
 @app.post("/studio/clean", dependencies=[Depends(_auth)])
 def studio_clean(req: StudioDatasetRequest) -> JSONResponse:
     """后台对干声素材集执行无损静音门控清洗（输出到 `<名称>-clean`，不破坏原文件）。"""
-    try:
-        task = STUDIO.start_clean(req.dataset)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    with manager.gpu_lock:
+        maint, m_reason = manager.is_maintenance()
+        if maint:
+            raise HTTPException(503, f"服务正在更新维护中（{m_reason or '请稍候'}），暂不接收清洗任务")
+        try:
+            task = STUDIO.start_clean(req.dataset)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
     return JSONResponse(task, status_code=202)
 
 

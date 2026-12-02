@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
+import hashlib
 import json
 import logging
 import re
@@ -106,6 +107,37 @@ _DIRECT_AUDIO_RE = re.compile(r"^https?://\S+\.(?:mp3|wav|m4a|flac|ogg)(?:\?\S*)
 
 class SourceError(RuntimeError):
     """音源不可用或找不到歌曲。"""
+
+
+def _cache_source_identity(track: dict[str, Any], resolved_origin: str, url: str) -> str:
+    """返回与显示歌名无关、且不暴露临时媒体 URL 的稳定来源指纹。"""
+    provider_origin = str(track.get("origin") or resolved_origin or "source").lower()
+    origin = str(resolved_origin or provider_origin).lower()
+    provider_id = str(track.get("provider_id") or "").strip()
+    if not provider_id:
+        legacy_id = str(track.get("id") or "").strip()
+        if legacy_id and not legacy_id.isdecimal():
+            provider_id = legacy_id
+    source_id = provider_id
+    if not source_id:
+        if origin == "bilibili":
+            source_id = str(track.get("bvid") or "")
+        elif origin == "qq":
+            source_id = str(track.get("songmid") or "")
+        elif origin == "meting":
+            source_id = str(track.get("netease_id") or track.get("gd_id") or "")
+        elif track.get("gd_id") and str(track.get("gd_source") or "").lower() == origin:
+            source_id = str(track["gd_id"])
+        elif origin in ("netease", "kugou", "kuwo", "joox"):
+            source_id = str(track.get("netease_id") or "") if origin == "netease" else ""
+        elif origin in ("local", "upload"):
+            source_id = str(track.get("source_id") or track.get("path") or "")
+    kind = "provider-id" if source_id else "media-url"
+    value = source_id or str(url or "").strip()
+    if not value:
+        return ""
+    payload = json.dumps([provider_origin, origin, kind, value], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _clean(text: str) -> str:
@@ -497,6 +529,38 @@ def _search_bilibili(cfg: dict, keyword: str, limit: int = 5, *, general_music: 
     return candidates[:limit]
 
 
+def _search_bilibili_music_mix(cfg: dict, keyword: str, limit: int = 3) -> list[dict[str, Any]]:
+    """自动搜歌并发混入的高质量 B 站音乐区完整版（严格过滤短片段、伴奏、教程与合集）。"""
+    q = _clean_keyword(keyword)
+    if not q:
+        return []
+    max_sec = int((cfg.get("limits") or {}).get("max_song_seconds", 420))
+    raw = _search_bilibili(cfg, q, limit=max(limit * 4, 12), general_music=True)
+    if not raw:
+        return []
+    exempt = _exempt_words(q)
+    tokens = [t for t in q.split(" ") if t]
+    picked: list[dict[str, Any]] = []
+    for item in raw:
+        dur = int(item.get("duration") or 0)
+        if dur < 70 or dur > max_sec:
+            continue
+        title = item.get("title") or ""
+        tl = title.lower()
+        if any(w in tl for w in _BILI_NOISE_WORDS if w not in exempt):
+            continue
+        if _has_bad_word(item, exempt):
+            continue
+        if _title_relevance(title, item.get("artist") or "", q, tokens) < 0.35:
+            continue
+        tagged = dict(item)
+        tagged["bili_music_mix"] = True
+        picked.append(tagged)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
 def _bili_audio_urls(cfg: dict, bvid: str) -> list[str]:
     """bvid -> cid -> 返回 DASH 纯音频流直链列表（含 backupUrl 镜像）。"""
     source = cfg.get("source", {})
@@ -618,6 +682,51 @@ def _search_qq(cfg: dict, keyword: str, limit: int = 6) -> list[dict[str, Any]]:
             "origin": "qq",
         })
     return out
+
+
+def _qq_batch_playable(cfg: dict, mids: list[str]) -> set[str] | None:
+    """一次批量 CgiGetVkey 查询，判断多个 QQ songmid 是否可直取有效播放直链。
+
+    - 未配置 QQ Cookie 时返回空集合（0 网络开销）；
+    - 网络/接口异常时返回 None（调用方视为未知，不做误杀）。
+    """
+    unique_mids = [m for m in dict.fromkeys(str(x or "").strip() for x in mids) if m]
+    if not unique_mids:
+        return set()
+    cookie = _qq_cookie(cfg)
+    if not cookie:
+        return set()
+    uin = _qq_uin(cookie)
+    payload = {
+        "req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": {
+            "guid": "10000",
+            "songmid": unique_mids[:15],
+            "songtype": [0] * len(unique_mids[:15]),
+            "uin": uin,
+            "loginflag": 1,
+            "platform": "20",
+            "filename": [f"M500{m}.mp3" for m in unique_mids[:15]],
+        }},
+        "comm": {"uin": uin, "format": "json", "ct": 24, "cv": 0},
+    }
+    url = ("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data="
+           + urllib.parse.quote(json.dumps(payload)))
+    try:
+        resp = httpx.get(
+            url,
+            headers={"Cookie": cookie, "Referer": "https://y.qq.com/", "User-Agent": UA},
+            timeout=6.0,
+        )
+        resp.raise_for_status()
+        rows = ((resp.json().get("req_0") or {}).get("data") or {}).get("midurlinfo") or []
+        return {
+            str(row.get("songmid") or "").strip()
+            for row in rows
+            if isinstance(row, dict) and (row.get("purl") or "").strip()
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("QQ 批量可用性探测跳过: %s", exc)
+        return None
 
 
 def _qq_audio_url(cfg: dict, songmid: str) -> str:
@@ -840,7 +949,7 @@ def _search_txqq(cfg: dict, keyword: str, limit: int = 6) -> list[dict[str, Any]
             title = _clean(item.get("title") or "")
             if not url or not title:
                 continue
-            sid = str(item.get("songid") or url[:32])
+            sid = str(item.get("songid") or hashlib.sha256(url.encode("utf-8")).hexdigest())
             rows.append({
                 "title": title,
                 "artist": _clean(item.get("author") or ""),
@@ -873,13 +982,13 @@ def _search_txqq(cfg: dict, keyword: str, limit: int = 6) -> list[dict[str, Any]
 
 # ---------------------------------------------------------------- 网易云官方直搜 + Meting 兜底
 def _search_netease_direct(keyword: str, limit: int = 5) -> list[dict[str, Any]]:
-    """网易云公开云搜索（仅元数据，可搭配 GD/Meting 取直链）。"""
+    """网易云公开云搜索（仅元数据，含真实时长与 fee 权限标识，可搭配 GD/Meting 取直链）。"""
     try:
         r = httpx.post(
             "https://music.163.com/api/cloudsearch/pc",
             data={"s": keyword, "type": 1, "limit": max(limit, 6), "offset": 0},
             headers={"User-Agent": UA, "Referer": "https://music.163.com/"},
-            timeout=10.0,
+            timeout=6.0,
         )
         r.raise_for_status()
         songs = (r.json().get("result") or {}).get("songs") or []
@@ -892,11 +1001,19 @@ def _search_netease_direct(keyword: str, limit: int = 5) -> list[dict[str, Any]]
         if not sid or not name:
             continue
         ars = [str(a.get("name") or "") for a in (s.get("ar") or []) if isinstance(a, dict)]
+        fee_raw = s.get("fee")
+        fee = int(fee_raw) if isinstance(fee_raw, int) else (int(fee_raw) if str(fee_raw or "").isdigit() else 0)
+        priv = s.get("privilege") if isinstance(s.get("privilege"), dict) else {}
+        priv_pl = priv.get("pl")
+        priv_st = priv.get("st")
         out.append({
             "title": name,
             "artist": _clean(",".join(a for a in ars if a)),
             "album": _clean((s.get("al") or {}).get("name") or ""),
             "duration": int((s.get("dt") or 0) // 1000),
+            "netease_fee": fee,
+            "netease_pl": int(priv_pl) if isinstance(priv_pl, int) else None,
+            "netease_st": int(priv_st) if isinstance(priv_st, int) else None,
             "gd_id": str(sid),
             "gd_source": "netease",
             "netease_id": str(sid),
@@ -907,6 +1024,55 @@ def _search_netease_direct(keyword: str, limit: int = 5) -> list[dict[str, Any]]
     return out[:limit]
 
 
+def _extract_netease_id(track: dict[str, Any]) -> str:
+    nid = str(track.get("netease_id") or "").strip()
+    if nid:
+        return nid
+    if str(track.get("gd_source") or "").lower() == "netease" and track.get("gd_id"):
+        return str(track.get("gd_id") or "").strip()
+    pid = str(track.get("provider_id") or track.get("id") or "").strip()
+    for prefix in ("gd:netease:", "netease:", "txqq:netease:"):
+        if pid.startswith(prefix):
+            return pid.removeprefix(prefix).strip()
+    return ""
+
+
+def _netease_batch_meta(keyword: str, tracks: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """一次轻量网易云公开云搜索，按曲目 ID 精确回填 VIP fee 权限与真实时长。
+
+    - 无网易云候选或全部已自带 fee+时长时直接返回空字典（0 网络开销）；
+    - 网络/接口异常静默返回空字典，不误杀也不拖慢预览。
+    """
+    need_lookup = False
+    for t in tracks:
+        if str(t.get("origin") or "").lower() != "netease":
+            continue
+        nid = _extract_netease_id(t)
+        if not nid:
+            continue
+        if "netease_fee" not in t or not int(t.get("duration") or 0):
+            need_lookup = True
+            break
+    if not need_lookup:
+        return {}
+    cleaned = _clean_keyword(keyword)
+    if not cleaned:
+        return {}
+    rows = _search_netease_direct(cleaned, limit=20)
+    meta: dict[str, dict[str, int]] = {}
+    for row in rows:
+        nid = str(row.get("netease_id") or "").strip()
+        if not nid:
+            continue
+        meta[nid] = {
+            "fee": int(row.get("netease_fee") or 0),
+            "duration": int(row.get("duration") or 0),
+            "pl": row.get("netease_pl"),
+            "st": row.get("netease_st"),
+        }
+    return meta
+
+
 def _meting_audio_url(netease_id: str) -> str:
     if not netease_id:
         return ""
@@ -914,11 +1080,81 @@ def _meting_audio_url(netease_id: str) -> str:
 
 
 # ---------------------------------------------------------------- 取址策略
-def best_url(cfg: dict, track: dict[str, Any]) -> tuple[str, str, bool]:
+def _selected_qq_mid(track: dict[str, Any]) -> str:
+    if str(track.get("origin") or "").lower() != "qq":
+        return ""
+    provider_id = str(track.get("provider_id") or track.get("id") or "").strip()
+    if provider_id.startswith("qq:"):
+        return provider_id.removeprefix("qq:").strip()
+    if not provider_id or provider_id.isdecimal():
+        return str(track.get("songmid") or "").strip()
+    return ""
+
+
+def _selected_bvid(track: dict[str, Any]) -> str:
+    if str(track.get("origin") or "").lower() != "bilibili":
+        return ""
+    provider_id = str(track.get("provider_id") or track.get("id") or "").strip()
+    if _BV_RE.fullmatch(provider_id):
+        return provider_id
+    if not provider_id or provider_id.isdecimal():
+        return str(track.get("bvid") or "").strip()
+    return ""
+
+
+def best_url(cfg: dict, track: dict[str, Any], *, exact: bool = False) -> tuple[str, str, bool]:
     """为单个候选按优先级解析音频直链，返回 (url, 来源标记, 是否翻唱兜底)。"""
     source = cfg.get("source", {})
     order = source.get("order") or ["bilibili", "gd", "txqq", "qq"]
     mid = track.get("songmid") or ""
+
+    if exact:
+        selected_origin = str(track.get("origin") or "").lower()
+        provider_id = str(track.get("provider_id") or track.get("id") or "").strip()
+        direct_url = (track.get("url") or "").strip()
+        source_mid = _selected_qq_mid(track)
+        if source_mid:
+            try:
+                u = _qq_audio_url(cfg, source_mid)
+                return (u, "qq", False) if u else ("", "", False)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                logger.warning("所选 QQ 音源取址失败：%s", exc)
+                return "", "", False
+        if selected_origin == "bilibili":
+            bvid = _selected_bvid(track)
+            u = _bili_audio_url(cfg, bvid) if bvid else ""
+            return (u, "bilibili", False) if u else ("", "", False)
+        if provider_id.startswith("txqq:"):
+            _, txqq_type, source_id = (provider_id.split(":", 2) + [""])[:3]
+            if direct_url and txqq_type and source_id:
+                return direct_url, txqq_type, False
+            return "", "", False
+        if provider_id.startswith("gd:"):
+            _, gd_source, source_id = (provider_id.split(":", 2) + [""])[:3]
+        elif provider_id.startswith("netease:") and selected_origin == "netease":
+            gd_source, source_id = "netease", provider_id.removeprefix("netease:")
+        elif (not provider_id or provider_id.isdecimal()) and selected_origin == "netease":
+            # Legacy payloads can carry IDs from a different search result. Prefer the native ID.
+            gd_source = "netease"
+            source_id = str(track.get("netease_id") or "")
+            if not source_id and track.get("gd_source") == "netease":
+                source_id = str(track.get("gd_id") or "")
+        elif (not provider_id or provider_id.isdecimal()) and selected_origin == "meting":
+            u = _meting_audio_url(track.get("netease_id") or "")
+            return (u, "meting", False) if u else ("", "", False)
+        elif (not provider_id or provider_id.isdecimal()) and selected_origin in ("kugou", "kuwo", "joox", "txqq") and direct_url:
+            return direct_url, selected_origin, False
+        else:
+            return "", "", False
+        gd_source = "netease" if gd_source == "gd" else gd_source
+        if gd_source and gd_source == selected_origin and source_id:
+            u = _gd_url_by_id(cfg, gd_source, source_id)
+            if u:
+                return u, gd_source, False
+            if gd_source == "netease" and source.get("meting_enabled", True):
+                return _meting_audio_url(source_id), "meting", False
+        return "", "", False
+
 
     # 1. B 站候选必须直接走 B 站取址
     if track.get("bvid"):
@@ -963,7 +1199,8 @@ def best_url(cfg: dict, track: dict[str, Any]) -> tuple[str, str, bool]:
 
 
 # ---------------------------------------------------------------- 并发综合搜索
-def search(cfg: dict, keyword: str, limit: int = 8, *, source_hint: str = "auto") -> list[dict[str, Any]]:
+def search(cfg: dict, keyword: str, limit: int = 8, *, source_hint: str = "auto",
+           exact_candidates: bool = False) -> list[dict[str, Any]]:
     """多平台并发搜索 + 去重 + 强相关性排序。
 
     source_hint:
@@ -997,13 +1234,24 @@ def search(cfg: dict, keyword: str, limit: int = 8, *, source_hint: str = "auto"
     exempt = _exempt_words(cleaned)
 
     # 2. 并发查询三大音乐源：QQ 官方、GD 网易云、txqq（酷狗/网易云/QQ）
+    #    预览模式（exact_candidates=True）且自动选源时，同步并发混入 2–3 条 B 站音乐区完整版
+    bili_mix_enabled = bool(
+        exact_candidates
+        and source_hint == "auto"
+        and bili_enabled
+        and source_cfg.get("bili_preview_mix", True)
+    )
     tasks = {
         "qq": lambda: _search_qq(cfg, cleaned, max(limit, 8)),
         "gd": lambda: _search_gd(cfg, cleaned, max(limit, 8)),
         "txqq": lambda: _search_txqq(cfg, cleaned, max(limit, 8)),
     }
+    if bili_mix_enabled:
+        bili_mix_limit = min(3, max(2, limit // 3))
+        tasks["bilibili_mix"] = lambda: _search_bilibili_music_mix(cfg, cleaned, limit=bili_mix_limit)
+
     tracks: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futs = {pool.submit(fn): name for name, fn in tasks.items()}
         for fut in as_completed(futs):
             name = futs[fut]
@@ -1024,27 +1272,37 @@ def search(cfg: dict, keyword: str, limit: int = 8, *, source_hint: str = "auto"
     if not tracks:
         raise SourceError(f"全平台都没搜到《{raw_kw}》，可以换个写法或直接贴 B 站 BV 号")
 
-    # 3. 合并去重：同名同歌手保留信息最全的一条（同时把 gd_id/songmid/url 合并进去！）
-    merged: dict[tuple[str, str], dict[str, Any]] = {}
-    for t in tracks:
-        key = (_norm_name(t.get("title") or ""), _norm_name((t.get("artist") or "").split(",")[0]))
-        if key not in merged:
-            merged[key] = dict(t)
-        else:
-            existing = merged[key]
-            for field in ("songmid", "gd_id", "gd_source", "netease_id", "url", "album", "bvid"):
-                if not existing.get(field) and t.get(field):
-                    existing[field] = t[field]
-            if not existing.get("duration") and t.get("duration"):
-                existing["duration"] = t["duration"]
+    if exact_candidates:
+        # 保留用户可单独选择的录音。相同标题和歌手可以对应多份不同母带。
+        by_id = {}
+        for track in tracks:
+            identity = (track.get("origin"), track.get("id"))
+            if identity[1]:
+                by_id.setdefault(identity, track)
+        unique = list(by_id.values())
+    else:
+        # 3. 合并去重：同名同歌手保留信息最全的一条（同时把 gd_id/songmid/url 合并进去！）
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        for t in tracks:
+            key = (_norm_name(t.get("title") or ""), _norm_name((t.get("artist") or "").split(",")[0]))
+            if key not in merged:
+                merged[key] = dict(t)
+            else:
+                existing = merged[key]
+                for field in ("songmid", "gd_id", "gd_source", "netease_id", "url", "album", "bvid"):
+                    if not existing.get(field) and t.get(field):
+                        existing[field] = t[field]
+                if not existing.get("duration") and t.get("duration"):
+                    existing["duration"] = t["duration"]
 
-    unique = list(merged.values())
+        unique = list(merged.values())
     ranked = sorted(
         unique,
         key=lambda t: (
             _has_bad_word(t, exempt),
             0 if _title_relevance(t.get("title", ""), t.get("artist", ""), cleaned, tokens) >= 0.25 else 1,
             -_score(t, cleaned, tokens, exempt),
+            str(t.get("id") or "") if exact_candidates else "",
         ),
     )
 
@@ -1056,7 +1314,8 @@ def search(cfg: dict, keyword: str, limit: int = 8, *, source_hint: str = "auto"
     ]
 
     # 如果音乐平台压根没有歌名相关的结果，自动混入 B 站通用搜索结果救场！
-    if not good and bili_enabled and source_hint != "music":
+    relevant = [t for t in ranked if _title_relevance(t.get("title", ""), t.get("artist", ""), cleaned, tokens) >= 0.25] if exact_candidates else []
+    if not (good or relevant) and bili_enabled and source_hint != "music":
         try:
             bili_rescue = _search_bilibili(cfg, cleaned, min(limit, 5), general_music=True)
             if bili_rescue:
@@ -1065,25 +1324,102 @@ def search(cfg: dict, keyword: str, limit: int = 8, *, source_hint: str = "auto"
         except Exception as exc:  # noqa: BLE001
             logger.debug("B 站救场搜索失败: %s", exc)
 
+    if relevant:
+        if bili_mix_enabled:
+            music_rows = [t for t in relevant if not t.get("bili_music_mix")][:limit]
+            bili_rows = [t for t in relevant if t.get("bili_music_mix")][:3]
+            return music_rows + bili_rows
+        return relevant[:limit]
     kept = good or [t for t in ranked if not _has_bad_word(t, exempt)] or ranked
+    if bili_mix_enabled:
+        music_rows = [t for t in kept if not t.get("bili_music_mix")][:limit]
+        bili_rows = [t for t in kept if t.get("bili_music_mix")][:3]
+        return music_rows + bili_rows
     return kept[:limit]
 
 
 def search_preview(cfg: dict, keyword: str, limit: int = 8, *, source_hint: str = "auto") -> list[dict[str, Any]]:
-    """供 WebUI 试听工坊展示的候选列表（带中文音源标签与时长）。"""
-    tracks = search(cfg, keyword, limit=limit, source_hint=source_hint)
+    """供 WebUI 试听工坊展示的候选列表（带中文音源标签、真实时长、VIP 试听标灰与 B 站完整版混入）。"""
+    tracks = search(cfg, keyword, limit=limit, source_hint=source_hint, exact_candidates=True)
+    qq_mids = [str(t.get("songmid") or "").strip() for t in tracks if str(t.get("origin") or "") == "qq"]
+    has_netease = any(str(t.get("origin") or "").lower() == "netease" for t in tracks)
+    has_qq_cookie = bool(_qq_cookie(cfg))
+
+    qq_playable: set[str] | None = set()
+    netease_meta: dict[str, dict[str, int]] = {}
+    if qq_mids and has_netease:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_qq = pool.submit(_qq_batch_playable, cfg, qq_mids)
+            f_ne = pool.submit(_netease_batch_meta, keyword, tracks)
+            qq_playable = f_qq.result()
+            netease_meta = f_ne.result()
+    elif qq_mids:
+        qq_playable = _qq_batch_playable(cfg, qq_mids)
+    elif has_netease:
+        netease_meta = _netease_batch_meta(keyword, tracks)
+
     out: list[dict[str, Any]] = []
     for i, t in enumerate(tracks):
         origin = str(t.get("origin") or "txqq")
+        duration = int(t.get("duration") or 0)
+        playable = True
+        playable_hint = ""
+        if origin == "qq" and qq_playable is not None:
+            mid = str(t.get("songmid") or "").strip()
+            playable = bool(mid and mid in qq_playable)
+            if not playable:
+                playable_hint = "需QQ绿钻授权" if has_qq_cookie else "未配置QQ Cookie"
+        elif origin == "netease":
+            nid = _extract_netease_id(t)
+            n_info = netease_meta.get(nid) if nid else None
+            if duration <= 0 and n_info and int(n_info.get("duration") or 0) > 0:
+                duration = int(n_info["duration"])
+            if "netease_fee" in t:
+                fee = int(t.get("netease_fee") or 0)
+            elif n_info:
+                fee = int(n_info.get("fee") or 0)
+            else:
+                fee = 0
+            st_val = t.get("netease_st")
+            if st_val is None and n_info is not None:
+                st_val = n_info.get("st")
+            pl_val = t.get("netease_pl")
+            if pl_val is None and n_info is not None:
+                pl_val = n_info.get("pl")
+            if fee == 1:
+                playable = False
+                playable_hint = "网易云VIP · 仅60s试听"
+            elif fee == 4:
+                playable = False
+                playable_hint = "需网易云数字专辑"
+            elif st_val is not None and int(st_val) < 0:
+                playable = False
+                playable_hint = "网易云暂无版权"
+            elif pl_val is not None and int(pl_val) == 0:
+                playable = False
+                playable_hint = "网易云VIP · 不可直取"
+            elif 0 < duration <= 65:
+                playable = False
+                playable_hint = f"短片段（仅{duration}s）"
+        elif origin in ("kugou", "kuwo", "txqq") and 0 < duration <= 65:
+            playable = False
+            playable_hint = f"短片段（仅{duration}s）"
+        elif origin == "bilibili" and (t.get("bili_music_mix") or duration >= 70):
+            playable = True
+            playable_hint = "完整版"
+
         out.append({
             "index": i,
             "id": str(t.get("id") or i),
+            "provider_id": str(t.get("id") or ""),
             "title": t.get("title") or "",
             "artist": t.get("artist") or "",
             "album": t.get("album") or "",
-            "duration": int(t.get("duration") or 0),
+            "duration": duration,
             "origin": origin,
             "origin_label": _ORIGIN_LABELS.get(origin, origin),
+            "playable": playable,
+            "playable_hint": playable_hint,
             "bvid": t.get("bvid") or "",
             "gd_id": t.get("gd_id") or "",
             "gd_source": t.get("gd_source") or "",
@@ -1091,6 +1427,12 @@ def search_preview(cfg: dict, keyword: str, limit: int = 8, *, source_hint: str 
             "netease_id": t.get("netease_id") or "",
             "url": t.get("url") or "",
         })
+    # 稳定重排：优先把当前可直接翻唱的完整音源置顶，VIP 试听与受限曲目沉底并标明原因
+    out.sort(key=lambda item: 0 if item["playable"] else 1)
+    if limit > 0:
+        out = out[:limit]
+    for idx, item in enumerate(out):
+        item["index"] = idx
     return out
 
 
@@ -1165,12 +1507,13 @@ def download(url: str, dest: Path, cfg: dict, *, qq_media: bool = False) -> Path
 
 
 def _try_download_candidate(
-    candidate: dict[str, Any], cfg: dict, workdir: Path, tag: str = "input"
+    candidate: dict[str, Any], cfg: dict, workdir: Path, tag: str = "input", *, exact: bool = False
 ) -> tuple[Path, dict[str, Any]] | None:
     """尝试为单个候选下载完整音频；智能识别 30s VIP 试听片段。"""
     # B 站候选：支持主链 + backupUrl 多 CDN 容灾
-    if candidate.get("bvid"):
-        urls = _bili_audio_urls(cfg, candidate["bvid"])
+    bvid = _selected_bvid(candidate) if exact else candidate.get("bvid")
+    if bvid:
+        urls = _bili_audio_urls(cfg, bvid)
         for u in urls:
             try:
                 path = download(u, workdir / tag, cfg)
@@ -1179,19 +1522,20 @@ def _try_download_candidate(
                     path.unlink(missing_ok=True)
                     continue
                 return path, {
-                    "title": candidate.get("title") or candidate["bvid"],
+                    "title": candidate.get("title") or bvid,
                     "artist": candidate.get("artist") or "",
                     "album": "",
                     "origin": "bilibili",
                     "origin_label": "B站",
-                    "bvid": candidate["bvid"],
+                    "bvid": bvid,
+                    "cache_source_identity": _cache_source_identity({"bvid": bvid}, "bilibili", u),
                     "size_mb": round(size / 1048576, 1),
                 }
             except SourceError as exc:
                 logger.debug("B 站镜像下载失败: %s", exc)
         return None
 
-    url, origin, cover = best_url(cfg, candidate)
+    url, origin, cover = best_url(cfg, candidate, exact=exact)
     if not url:
         return None
     try:
@@ -1201,10 +1545,12 @@ def _try_download_candidate(
         return None
 
     size = path.stat().st_size
-    # 文件 < 2.0 MB 时用 ffprobe 检查真实时长，避免把 128k 完整短歌误杀，同时拦截 30s VIP 试听
-    if size < 2.0 * 1024 * 1024:
+    # 文件 < 3.2 MB 时用 ffprobe 检查真实时长，拦截 30s / 60s 320k 平台 VIP 试听片（~2.3MB）
+    # 注意：exact=True 时保留给 pipeline 区分「60s快速试听（可用）」与「完整整曲（拦截提示）」
+    if size < 3.2 * 1024 * 1024:
         dur = _probe_audio_duration(path, cfg)
-        if dur > 0 and dur < 55.0:
+        trial_limit = 55.0 if exact else 65.0
+        if dur > 0 and dur < trial_limit:
             logger.warning("候选 %s 仅 %.0fs（%.1f MB，判定为 VIP 试听），跳过",
                            candidate.get("title"), dur, size / 1048576)
             path.unlink(missing_ok=True)
@@ -1221,6 +1567,7 @@ def _try_download_candidate(
         "album": candidate.get("album") or "",
         "origin": origin,
         "origin_label": _ORIGIN_LABELS.get(origin, origin),
+        "cache_source_identity": _cache_source_identity(candidate, origin, url),
         "size_mb": round(size / 1048576, 1),
     }
     if cover:
@@ -1230,9 +1577,9 @@ def _try_download_candidate(
 
 
 def _resolve_qq_recording(selected: dict, cookie: str, cfg: dict, workdir: Path) -> tuple[Path, dict]:
-    mid = selected.get("songmid")
+    mid = _selected_qq_mid(selected)
     if not mid:
-        raise SourceError("所选 QQ 录音缺少 songmid，请重新选择")
+        raise SourceError("所选 QQ 录音缺少有效版本标识，请重新选择")
     try:
         with httpx.Client(headers={"User-Agent": UA}) as client:
             detail, rows = qq_recording.lookup(client, cookie, mid)
@@ -1269,6 +1616,7 @@ def _resolve_qq_recording(selected: dict, cookie: str, cfg: dict, workdir: Path)
                     return path, {"title": detail.get("title") or selected.get("title", ""),
                                   "artist": selected.get("artist", ""), "album": selected.get("album", ""),
                                   "origin": "qq", "origin_label": "QQ音乐", "songmid": mid,
+                                  "cache_source_identity": _cache_source_identity(selected, "qq", row["url"]),
                                   "duration": actual, "quality": row.get("quality"), "qq_recording_locked": True,
                                   "size_mb": round(path.stat().st_size / 1048576, 1)}
                 path.unlink(missing_ok=True)
@@ -1294,28 +1642,42 @@ def resolve(spec: dict, cfg: dict, workdir: Path) -> tuple[Path, dict[str, Any]]
         path = Path(local).expanduser()
         if not path.is_file():
             raise SourceError(f"本地音频不存在: {path}")
-        if spec.get("upload_id"):
-            return path, {"title": spec.get("song") or "上传音频", "artist": "", "origin": "upload", "origin_label": "上传"}
-        return path, {"title": path.stem, "artist": "", "origin": "local", "origin_label": "本地"}
+        upload_id = str(spec.get("upload_id") or "")
+        origin = "upload" if upload_id else "local"
+        source_ref = upload_id or str(path.resolve())
+        return path, {
+            "title": spec.get("song") or path.stem, "artist": "", "origin": origin,
+            "origin_label": "上传" if upload_id else "本地",
+            "cache_source_identity": _cache_source_identity({"source_id": source_ref}, origin, ""),
+        }
 
     direct = spec.get("audio_url")
     if direct:
         path = download(direct, workdir / "input", cfg)
-        return path, {"title": spec.get("song") or path.stem, "artist": "", "origin": "url", "origin_label": "直链"}
+        return path, {
+            "title": spec.get("song") or path.stem, "artist": "", "origin": "url", "origin_label": "直链",
+            "cache_source_identity": _cache_source_identity({}, "url", direct),
+        }
 
     # WebUI 点选的指定候选
     selected = spec.get("selected_track")
     if ((cfg.get("source") or {}).get("qq_exact_recording") is True
-            and isinstance(selected, dict) and selected.get("origin") == "qq"
+            and isinstance(selected, dict) and _selected_qq_mid(selected)
             and int(spec.get("preview_seconds") or 0) <= 0):
         cookie = _qq_cookie(cfg)
         if cookie:
             return _resolve_qq_recording(selected, cookie, cfg, workdir)
-    if isinstance(selected, dict) and (selected.get("bvid") or selected.get("gd_id") or selected.get("songmid") or selected.get("url")):
-        res = _try_download_candidate(selected, cfg, workdir)
+    if isinstance(selected, dict):
+        res = _try_download_candidate(selected, cfg, workdir, exact=True)
         if res is not None:
             return res
-        logger.warning("指定候选下载失败，回退常规搜索: %s", selected.get("title"))
+        title = selected.get('title') or spec.get('song') or '未命名'
+        if _selected_qq_mid(selected):
+            raise SourceError(
+                f"所选 QQ 音源《{title}》需要有效绿钻授权（或 Cookie 已过期）无法直取；"
+                "未改用同名歌曲，请改选列表里可用的网易云 / B站版本或更新 QQ Cookie"
+            )
+        raise SourceError(f"所选音源《{title}》不可用；未改用同名歌曲，请重新搜索并选择具体版本")
 
     # 指定 BV 号
     bvid = (spec.get("bvid") or "").strip()
@@ -1333,7 +1695,10 @@ def resolve(spec: dict, cfg: dict, workdir: Path) -> tuple[Path, dict[str, Any]]
     # 直接粘贴了音频直链
     if _DIRECT_AUDIO_RE.match(keyword):
         path = download(keyword, workdir / "input", cfg)
-        return path, {"title": path.stem, "artist": "", "origin": "url", "origin_label": "直链"}
+        return path, {
+            "title": path.stem, "artist": "", "origin": "url", "origin_label": "直链",
+            "cache_source_identity": _cache_source_identity({}, "url", keyword),
+        }
 
     # 直接粘贴了 BV 号或 B 站链接
     inline_bv = _extract_bvid(keyword)

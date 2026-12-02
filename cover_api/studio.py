@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -55,6 +57,341 @@ def _probe_duration(path: Path, ffprobe: str = "ffprobe") -> float:
         return 0.0
 
 
+class _WinJobObject:
+    """Windows 原生 Job Object 封装：跨启动器退出追踪并一键终止整棵后代进程树。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._handle: int | None = None
+        if os.name != "nt":
+            return
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            k32.SetInformationJobObject.restype = ctypes.c_int
+            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            k32.AssignProcessToJobObject.restype = ctypes.c_int
+            k32.QueryInformationJobObject.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ]
+            k32.QueryInformationJobObject.restype = ctypes.c_int
+            k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.TerminateJobObject.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            self._k32 = k32
+            h = k32.CreateJobObjectW(None, None)
+            if not h:
+                return
+            self._handle = int(h)
+
+            class _BasicLimit(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", ctypes.c_uint32),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", ctypes.c_uint32),
+                    ("SchedulingClass", ctypes.c_uint32),
+                ]
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [(f"c{i}", ctypes.c_uint64) for i in range(6)]
+
+            class _ExtLimit(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BasicLimit),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = _ExtLimit()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            k32.SetInformationJobObject(
+                ctypes.c_void_p(self._handle), 9, ctypes.byref(info), ctypes.sizeof(info),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("创建 Windows Job Object 失败，回退 taskkill: %s", exc)
+            self.close()
+
+    def assign_handle(self, h_proc: int) -> bool:
+        if not h_proc or os.name != "nt":
+            return False
+        with self._lock:
+            if not self._handle:
+                return False
+            try:
+                return bool(
+                    self._k32.AssignProcessToJobObject(
+                        ctypes.c_void_p(self._handle), ctypes.c_void_p(int(h_proc)),
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                return False
+
+    def assign(self, proc: subprocess.Popen[Any]) -> bool:
+        h_proc = getattr(proc, "_handle", None)
+        return self.assign_handle(int(h_proc)) if h_proc else False
+
+    def active_processes(self) -> int:
+        if os.name != "nt":
+            return 0
+        with self._lock:
+            if not self._handle:
+                return 0
+            try:
+                class _Acct(ctypes.Structure):
+                    _fields_ = [
+                        ("TotalUserTime", ctypes.c_int64),
+                        ("TotalKernelTime", ctypes.c_int64),
+                        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+                        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                        ("TotalPageFaultCount", ctypes.c_uint32),
+                        ("TotalProcesses", ctypes.c_uint32),
+                        ("ActiveProcesses", ctypes.c_uint32),
+                        ("TotalTerminatedProcesses", ctypes.c_uint32),
+                    ]
+
+                acct = _Acct()
+                ok = self._k32.QueryInformationJobObject(
+                    ctypes.c_void_p(self._handle), 1, ctypes.byref(acct), ctypes.sizeof(acct), None,
+                )
+                # 查询失败返回 -1（视为未知忙碌，避免误判空闲）
+                return int(acct.ActiveProcesses) if ok else -1
+            except Exception:  # noqa: BLE001
+                return -1
+
+    def is_alive(self) -> bool:
+        with self._lock:
+            if self._handle is None:
+                return False
+        cnt = self.active_processes()
+        return cnt != 0
+
+    def terminate(self, timeout: float = 4.0) -> bool:
+        if os.name != "nt":
+            return True
+        with self._lock:
+            if not self._handle:
+                return True
+            with contextlib.suppress(Exception):
+                self._k32.TerminateJobObject(ctypes.c_void_p(self._handle), 1)
+        deadline = time.monotonic() + max(0.0, timeout)
+        while self.active_processes() != 0:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        self.close()
+        return True
+
+    def close(self) -> None:
+        with self._lock:
+            h = self._handle
+            self._handle = None
+            if h and os.name == "nt":
+                with contextlib.suppress(Exception):
+                    self._k32.CloseHandle(ctypes.c_void_p(h))
+
+
+class _WinJobProcess:
+    """兼容 Popen 最小接口的 Windows 挂起创建进程包装器（已在首条用户态指令前绑定 Job Object）。"""
+
+    def __init__(self, handle: int, pid: int, stdout) -> None:
+        self._lock = threading.Lock()
+        self._handle: int | None = int(handle)
+        self._active_uses = 0
+        self._retire_handle = False
+        self.pid = int(pid)
+        self.stdout = stdout
+        self.returncode: int | None = None
+
+    def _acquire_handle(self) -> tuple[int | None, int | None]:
+        """在锁内借用有效句柄并递增活跃计数，保证使用期间句柄不会被其他线程关闭。"""
+        with self._lock:
+            if self.returncode is not None or self._handle is None:
+                return None, self.returncode
+            self._active_uses += 1
+            return self._handle, None
+
+    def _finalize_and_release(self, *, exited: bool) -> int | None:
+        """
+        统一管理退出码发布与最终句柄关闭：
+        - exited=True 时在锁内首次获取并发布 GetExitCodeProcess 结果，并标记句柄待关闭；
+        - 归还当前借用计数，仅当全部并发调用方离开后才唯一一次 CloseHandle。
+        """
+        import _winapi
+
+        to_close: int | None = None
+        with self._lock:
+            try:
+                if exited:
+                    if self.returncode is None and self._handle is not None:
+                        self.returncode = int(_winapi.GetExitCodeProcess(self._handle))
+                    self._retire_handle = True
+                rc = self.returncode
+            finally:
+                self._active_uses = max(0, self._active_uses - 1)
+                if self._retire_handle and self._active_uses == 0 and self._handle is not None:
+                    to_close = self._handle
+                    self._handle = None
+        if to_close is not None:
+            with contextlib.suppress(OSError):
+                _winapi.CloseHandle(to_close)
+        return rc
+
+    def poll(self) -> int | None:
+        h, rc = self._acquire_handle()
+        if h is None:
+            return rc
+        import _winapi
+
+        exited = False
+        try:
+            exited = _winapi.WaitForSingleObject(h, 0) == _winapi.WAIT_OBJECT_0
+        finally:
+            rc = self._finalize_and_release(exited=exited)
+        return rc
+
+    def wait(self, timeout: float | None = None) -> int:
+        h, rc = self._acquire_handle()
+        if h is None:
+            return 0 if rc is None else rc
+        import _winapi
+
+        ms = _winapi.INFINITE if timeout is None else max(0, int(timeout * 1000))
+        exited = False
+        try:
+            res = _winapi.WaitForSingleObject(h, ms)
+            if res == _winapi.WAIT_OBJECT_0:
+                exited = True
+        finally:
+            rc = self._finalize_and_release(exited=exited)
+        if exited:
+            return 0 if rc is None else rc
+        raise subprocess.TimeoutExpired(cmd=f"pid:{self.pid}", timeout=timeout or 0)
+
+    def terminate(self) -> None:
+        self.kill()
+
+    def kill(self) -> None:
+        h, _ = self._acquire_handle()
+        if h is None:
+            return
+        import _winapi
+
+        try:
+            with contextlib.suppress(OSError):
+                _winapi.TerminateProcess(h, 1)
+        finally:
+            self._finalize_and_release(exited=False)
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            with self._lock:
+                if self._active_uses != 0 or self._handle is None:
+                    return
+                h = self._handle
+                self._handle = None
+            import _winapi
+
+            with contextlib.suppress(OSError):
+                _winapi.CloseHandle(h)
+
+
+def _spawn_in_win_job(
+    argv: list[str],
+    *,
+    cwd: str | None,
+    env: dict[str, str] | None,
+    creationflags: int,
+) -> tuple[_WinJobProcess, _WinJobObject]:
+    """Windows 原子挂起创建进程 -> 绑定 Job Object -> 恢复主线程，彻底消灭派孙逃逸窗口。"""
+    import _winapi
+    import msvcrt
+
+    job = _WinJobObject()
+    if not job._handle:
+        raise RuntimeError("无法创建 Windows Job Object，拒绝启动工坊子进程")
+
+    cur_proc = _winapi.GetCurrentProcess()
+    r_pipe, w_pipe = _winapi.CreatePipe(None, 0)
+    w_inheritable = None
+    null_fd = None
+    stdin_inheritable = None
+    hp = ht = None
+    try:
+        w_inheritable = _winapi.DuplicateHandle(
+            cur_proc, w_pipe, cur_proc, 0, True, _winapi.DUPLICATE_SAME_ACCESS,
+        )
+        _winapi.CloseHandle(w_pipe)
+        w_pipe = None
+
+        null_fd = os.open(os.devnull, os.O_RDONLY)
+        null_handle = msvcrt.get_osfhandle(null_fd)
+        stdin_inheritable = _winapi.DuplicateHandle(
+            cur_proc, null_handle, cur_proc, 0, True, _winapi.DUPLICATE_SAME_ACCESS,
+        )
+        os.close(null_fd)
+        null_fd = None
+
+        si = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESTDHANDLES)
+        si.hStdInput = stdin_inheritable
+        si.hStdOutput = w_inheritable
+        si.hStdError = w_inheritable
+
+        CREATE_SUSPENDED = 0x00000004
+        cmdline = subprocess.list2cmdline(argv)
+        hp, ht, pid, _tid = _winapi.CreateProcess(
+            None, cmdline, None, None, True, creationflags | CREATE_SUSPENDED, env, cwd, si,
+        )
+
+        # 父侧立刻释放写入端，保证子进程退出时 stdout 读取端能收到 EOF
+        _winapi.CloseHandle(w_inheritable)
+        w_inheritable = None
+        _winapi.CloseHandle(stdin_inheritable)
+        stdin_inheritable = None
+
+        # 在子进程运行任何一条用户态指令前完成 Job Object 归属登记
+        if not job.assign_handle(hp):
+            with contextlib.suppress(OSError):
+                _winapi.TerminateProcess(hp, 1)
+            raise RuntimeError("无法将工坊子进程绑定到 Windows Job Object")
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.ResumeThread.argtypes = [ctypes.c_void_p]
+        k32.ResumeThread.restype = ctypes.c_uint32
+        prev = k32.ResumeThread(ctypes.c_void_p(ht))
+        if prev == 0xFFFFFFFF:
+            with contextlib.suppress(OSError):
+                _winapi.TerminateProcess(hp, 1)
+            raise RuntimeError("恢复工坊子进程主线程失败")
+        _winapi.CloseHandle(ht)
+        ht = None
+
+        r_fd = msvcrt.open_osfhandle(r_pipe, os.O_RDONLY)
+        r_pipe = None
+        stdout = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace")
+        return _WinJobProcess(hp, pid, stdout), job
+    except Exception:
+        for h in (ht, hp, w_inheritable, stdin_inheritable, w_pipe, r_pipe):
+            if h:
+                with contextlib.suppress(OSError):
+                    _winapi.CloseHandle(h)
+        if null_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(null_fd)
+        job.close()
+        raise
+
+
 class StudioManager:
     """管理干声素材库、异步分离任务与一键 RVC 训练任务（单任务串行）。"""
 
@@ -64,7 +401,11 @@ class StudioManager:
         self._datasets_root = Path(cfg.get("data_dir", "~/.local/share/feiyu-cover/jobs")).expanduser().parent / "datasets"
         self._datasets_root.mkdir(parents=True, exist_ok=True)
         self._proc: subprocess.Popen[str] | None = None
-        self._cancelled = False
+        self._pgid: int | None = None
+        self._win_job: _WinJobObject | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._cancel_event = threading.Event()
+        self._task_id: str = ""
         self._task: dict[str, Any] = {
             "id": "",
             "kind": "",           # "" | "separate" | "train"
@@ -88,9 +429,121 @@ class StudioManager:
         self._datasets_root.mkdir(parents=True, exist_ok=True)
         return self._datasets_root
 
-    def _update(self, **kwargs: Any) -> None:
+    @property
+    def _cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @_cancelled.setter
+    def _cancelled(self, value: bool) -> None:
+        if value:
+            self._cancel_event.set()
+        else:
+            self._cancel_event = threading.Event()
+
+    def _update(self, *, task_id: str | None = None, **kwargs: Any) -> None:
         with self._lock:
+            if task_id is not None and self._task.get("id") != task_id:
+                return
             self._task.update(kwargs)
+
+    @staticmethod
+    def _pgroup_alive(pgid: int | None) -> bool:
+        """POSIX 进程组存活探测：只要组内仍有任一后代进程存活即返回 True。"""
+        if os.name == "nt" or not pgid or not hasattr(os, "killpg"):
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    @classmethod
+    def _wait_pgroup_exit(cls, pgid: int | None, timeout: float) -> bool:
+        if not pgid or os.name == "nt":
+            return True
+        deadline = time.monotonic() + max(0.0, timeout)
+        while cls._pgroup_alive(pgid):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
+
+    @classmethod
+    def _terminate_proc_tree(
+        cls,
+        proc: subprocess.Popen[str] | None,
+        pgid: int | None = None,
+        win_job: _WinJobObject | None = None,
+    ) -> bool:
+        """终止整个子进程树（POSIX 整组 / Windows Job Object + taskkill /T），确认全员退出才返回 True。"""
+        if os.name == "nt":
+            proc_dead = proc is None or proc.poll() is not None
+            job_alive = win_job is not None and win_job.is_alive()
+            if proc_dead and not job_alive:
+                if win_job is not None:
+                    win_job.close()
+                return True
+            if win_job is not None:
+                job_exited = win_job.terminate(timeout=4.0)
+            else:
+                job_exited = True
+            if proc is not None and proc.poll() is None:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True, timeout=5, check=False,
+                    )
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                            proc.wait(timeout=2.0)
+            return (proc is None or proc.poll() is not None) and job_exited and not (win_job is not None and win_job.is_alive())
+
+        # POSIX: 子进程启动时启用了 start_new_session=True，进程组 ID == 根子进程 PID
+        target_pgid = pgid
+        if target_pgid is None and proc is not None:
+            with contextlib.suppress(OSError, AttributeError):
+                target_pgid = os.getpgid(proc.pid)
+            if target_pgid is None and getattr(proc, "pid", None):
+                target_pgid = int(proc.pid)
+        proc_dead = proc is None or proc.poll() is not None
+        if proc_dead and not cls._pgroup_alive(target_pgid):
+            return True
+
+        if target_pgid is not None and hasattr(os, "killpg"):
+            with contextlib.suppress(OSError):
+                os.killpg(target_pgid, signal.SIGTERM)
+        elif proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2.5)
+        if (proc is None or proc.poll() is not None) and cls._wait_pgroup_exit(target_pgid, 1.5):
+            return True
+
+        if target_pgid is not None and hasattr(os, "killpg"):
+            with contextlib.suppress(OSError):
+                os.killpg(target_pgid, signal.SIGKILL)
+        elif proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2.0)
+        return (proc is None or proc.poll() is not None) and cls._wait_pgroup_exit(target_pgid, 2.0)
 
     def _log(self, line: str) -> None:
         text = line.strip()
@@ -102,9 +555,29 @@ class StudioManager:
             if len(logs) > 30:
                 del logs[:-30]
 
+    def _proc_tree_alive_locked(self) -> bool:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        if self._pgid is not None:
+            if self._pgroup_alive(self._pgid):
+                return True
+            self._pgid = None
+        if self._win_job is not None:
+            if self._win_job.is_alive():
+                return True
+            self._win_job.close()
+            self._win_job = None
+        return False
+
     def is_busy(self) -> bool:
         with self._lock:
-            return self._task.get("status") == "running"
+            if self._task.get("status") in ("running", "cancelling"):
+                return True
+            if self._proc_tree_alive_locked():
+                return True
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return True
+            return False
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -220,26 +693,41 @@ class StudioManager:
 
     def cancel(self) -> tuple[bool, str]:
         with self._lock:
-            if self._task.get("status") != "running":
-                return False, "当前没有运行中的工坊任务"
-            self._cancelled = True
+            status = self._task.get("status")
+            task_id = str(self._task.get("id") or "")
             proc = self._proc
-        if proc is not None and proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.terminate()
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(OSError):
-                    proc.kill()
-        self._update(
-            status="cancelled",
-            stage="cancelled",
-            message="任务已手动停止",
-            finished_at=time.time(),
-        )
-        self._log("用户手动中止了当前任务")
-        return True, "已发送停止信号"
+            pgid = self._pgid
+            win_job = self._win_job
+            worker = self._worker_thread
+            alive_proc = self._proc_tree_alive_locked()
+            alive_worker = worker is not None and worker.is_alive()
+            if status not in ("running", "cancelling") and not alive_proc and not alive_worker:
+                return False, "当前没有运行中的工坊任务"
+            self._cancel_event.set()
+            self._task.update(
+                status="cancelling",
+                stage="cancelling",
+                message="正在停止工坊任务并等待释放显卡…",
+            )
+        if (proc is not None and proc.poll() is None) or self._pgroup_alive(pgid) or (win_job is not None and win_job.is_alive()):
+            self._terminate_proc_tree(proc, pgid=pgid, win_job=win_job)
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=5.0)
+        with self._lock:
+            still_proc = self._proc_tree_alive_locked()
+            still_worker = self._worker_thread is not None and self._worker_thread.is_alive()
+            if not still_proc and not still_worker:
+                if self._task.get("id") == task_id:
+                    self._task.update(
+                        status="cancelled",
+                        stage="cancelled",
+                        message="任务已手动停止",
+                        finished_at=time.time(),
+                    )
+                self._log("用户手动中止了当前任务")
+                return True, "已停止工坊任务"
+        self._log("已发送停止信号，等待子进程树完全退出释放显卡")
+        return True, "已发送停止信号，正在等待子进程树退出释放显卡"
 
     # ------------------------------------------------------------------ 干声分离
     def start_separate(self, *, dataset_name: str, source_input: str) -> dict[str, Any]:
@@ -251,10 +739,12 @@ class StudioManager:
             raise ValueError("请输入歌名、B 站 BV 号，或本机音频/文件夹路径")
 
         with self._lock:
-            if self._task.get("status") == "running":
+            if self.is_busy():
                 raise RuntimeError("已有工坊任务正在运行，请等待完成或先停止")
-            self._cancelled = False
+            cancel_ev = threading.Event()
+            self._cancel_event = cancel_ev
             task_id = uuid.uuid4().hex[:10]
+            self._task_id = task_id
             out_dir = self.datasets_root / ds
             out_dir.mkdir(parents=True, exist_ok=True)
             self._task = {
@@ -274,18 +764,18 @@ class StudioManager:
                 "finished_at": 0.0,
                 "logs": [f"开始干声提取 → 素材集「{ds}」"],
             }
-
-        t = threading.Thread(
-            target=self._run_separate_worker,
-            args=(ds, src_text, out_dir),
-            name=f"studio-sep-{task_id}",
-            daemon=True,
-        )
-        t.start()
+            t = threading.Thread(
+                target=self._run_separate_worker,
+                args=(ds, src_text, out_dir, task_id, cancel_ev),
+                name=f"studio-sep-{task_id}",
+                daemon=True,
+            )
+            self._worker_thread = t
+            t.start()
         return self.status()["task"]
 
     def _run_subprocess(self, cmd: str | list[str], *, cwd: str | None = None, env_extra: dict[str, str] | None = None,
-                        on_line=None) -> int:
+                        on_line=None, cancel_event: threading.Event | None = None) -> int:
         argv = pipeline._split_cmd(cmd)
         env = os.environ.copy()
         env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -302,17 +792,37 @@ class StudioManager:
             "bufsize": 1,
         }
         if os.name == "nt":
-            popen_kw["creationflags"] = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+            flags = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+            flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            popen_kw["creationflags"] = flags
         else:
+            popen_kw["start_new_session"] = True
             def _nice() -> None:
                 if hasattr(os, "nice"):
                     with contextlib.suppress(OSError):
                         os.nice(10)
             popen_kw["preexec_fn"] = _nice
 
-        proc = subprocess.Popen(argv, **popen_kw)
+        # 在锁内检查取消标志并原子启动/登记子进程，杜绝启动后尚未登记时被 cancel 漏杀的窗口
         with self._lock:
-            self._proc = proc
+            ev = cancel_event or self._cancel_event
+            if ev.is_set():
+                return -1
+            proc_pgid: int | None = None
+            proc_job: _WinJobObject | None = None
+            if os.name == "nt":
+                win_flags = int(popen_kw.get("creationflags") or 0)
+                proc, proc_job = _spawn_in_win_job(argv, cwd=cwd, env=env, creationflags=win_flags)
+                self._proc = proc  # type: ignore[assignment]
+                self._win_job = proc_job
+            else:
+                proc = subprocess.Popen(argv, **popen_kw)
+                self._proc = proc
+                with contextlib.suppress(OSError, AttributeError):
+                    proc_pgid = os.getpgid(proc.pid)
+                if proc_pgid is None and getattr(proc, "pid", None):
+                    proc_pgid = int(proc.pid)
+                self._pgid = proc_pgid
         try:
             assert proc.stdout is not None
             for raw_line in proc.stdout:
@@ -326,11 +836,29 @@ class StudioManager:
                     self._log(last_seg)
             return proc.wait()
         finally:
+            exited = self._terminate_proc_tree(proc, pgid=proc_pgid, win_job=proc_job)
             with self._lock:
-                if self._proc is proc:
+                # 只有确认整棵子进程树都已退出才释放句柄；若强杀仍未退出则继续保持 is_busy() 为 True
+                if exited and self._proc is proc:
                     self._proc = None
+                if exited and self._pgid == proc_pgid:
+                    self._pgid = None
+                if exited and self._win_job is proc_job:
+                    self._win_job = None
+            if proc.stdout:
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
 
-    def _run_separate_worker(self, ds: str, src_text: str, out_dir: Path) -> None:
+    def _run_separate_worker(
+        self,
+        ds: str,
+        src_text: str,
+        out_dir: Path,
+        task_id: str | None = None,
+        cancel_ev: threading.Event | None = None,
+    ) -> None:
+        ev = cancel_ev or self._cancel_event
+        tid = task_id or str(self._task.get("id") or "")
         tmp_work = out_dir / "_sep_tmp"
         try:
             # 8GB 显存硬隔离：分离前先卸载 RVC Worker
@@ -433,6 +961,17 @@ class StudioManager:
             )
         finally:
             shutil.rmtree(tmp_work, ignore_errors=True)
+            with self._lock:
+                if self._worker_thread is threading.current_thread():
+                    self._worker_thread = None
+                if ev.is_set() and self._task.get("id") == tid and self._task.get("status") in ("running", "cancelling"):
+                    if not self._proc_tree_alive_locked():
+                        self._task.update(
+                            status="cancelled",
+                            stage="cancelled",
+                            message="任务已手动停止",
+                            finished_at=time.time(),
+                        )
 
     # ------------------------------------------------------------------ 一键训练
     def start_train(
@@ -472,10 +1011,12 @@ class StudioManager:
         batch_size = max(1, min(int(batch_size or 4), 16))
 
         with self._lock:
-            if self._task.get("status") == "running":
+            if self.is_busy():
                 raise RuntimeError("已有工坊任务正在运行，请等待完成或先停止")
-            self._cancelled = False
+            cancel_ev = threading.Event()
+            self._cancel_event = cancel_ev
             task_id = uuid.uuid4().hex[:10]
+            self._task_id = task_id
             self._task = {
                 "id": task_id,
                 "kind": "train",
@@ -493,14 +1034,14 @@ class StudioManager:
                 "finished_at": 0.0,
                 "logs": [f"开始训练「{name}」| 方案={prof} | 素材={ds_path.name} ({len(wavs)} 个文件) | {epochs} 轮"],
             }
-
-        t = threading.Thread(
-            target=self._run_train_worker,
-            args=(name, ds_path, prof, epochs, batch_size, rvc_py, rvc_cwd),
-            name=f"studio-train-{task_id}",
-            daemon=True,
-        )
-        t.start()
+            t = threading.Thread(
+                target=self._run_train_worker,
+                args=(name, ds_path, prof, epochs, batch_size, rvc_py, rvc_cwd, task_id, cancel_ev),
+                name=f"studio-train-{task_id}",
+                daemon=True,
+            )
+            self._worker_thread = t
+            t.start()
         return self.status()["task"]
 
     def _run_train_worker(
@@ -512,7 +1053,11 @@ class StudioManager:
         batch_size: int,
         rvc_py: Path,
         rvc_cwd: Path,
+        task_id: str | None = None,
+        cancel_ev: threading.Event | None = None,
     ) -> None:
+        ev = cancel_ev or self._cancel_event
+        tid = task_id or str(self._task.get("id") or "")
         try:
             rvc_worker.POOL.unload(force=True)
             sr = "32000" if prof == "refinegan" else "40000"
@@ -652,6 +1197,18 @@ class StudioManager:
                 message=f"训练失败：{exc}",
                 finished_at=time.time(),
             )
+        finally:
+            with self._lock:
+                if self._worker_thread is threading.current_thread():
+                    self._worker_thread = None
+                if ev.is_set() and self._task.get("id") == tid and self._task.get("status") in ("running", "cancelling"):
+                    if not self._proc_tree_alive_locked():
+                        self._task.update(
+                            status="cancelled",
+                            stage="cancelled",
+                            message="任务已手动停止",
+                            finished_at=time.time(),
+                        )
 
     def _resolve_dataset_dir(self, dataset_path: str) -> Path:
         raw = (dataset_path or "").strip()
@@ -913,11 +1470,14 @@ print(json.dumps(out))
         out_dir.mkdir(parents=True, exist_ok=True)
 
         with self._lock:
-            if self._task["status"] == "running":
-                raise RuntimeError("干声工坊当前有任务在运行，请等待完成或先停止")
-            self._cancelled = False
+            if self.is_busy():
+                raise RuntimeError("干声工坊当前有任务在运行或正在停止，请等待完成或先停止")
+            cancel_ev = threading.Event()
+            self._cancel_event = cancel_ev
+            task_id = uuid.uuid4().hex[:10]
+            self._task_id = task_id
             self._task = {
-                "id": uuid.uuid4().hex[:10],
+                "id": task_id,
                 "kind": "clean",
                 "status": "running",
                 "stage": "cleaning",
@@ -933,24 +1493,35 @@ print(json.dumps(out))
                 "finished_at": 0.0,
                 "logs": [f"开始静音清洗：{ds} → {out_dir}"],
             }
-
-        t = threading.Thread(
-            target=self._run_clean_worker,
-            args=(files, out_dir, clean_name),
-            daemon=True,
-        )
-        t.start()
+            t = threading.Thread(
+                target=self._run_clean_worker,
+                args=(files, out_dir, clean_name, task_id, cancel_ev),
+                name=f"studio-clean-{task_id}",
+                daemon=True,
+            )
+            self._worker_thread = t
+            t.start()
         return self.status()["task"]
 
-    def _run_clean_worker(self, files: list[Path], out_dir: Path, clean_name: str) -> None:
+    def _run_clean_worker(
+        self,
+        files: list[Path],
+        out_dir: Path,
+        clean_name: str,
+        task_id: str | None = None,
+        cancel_ev: threading.Event | None = None,
+    ) -> None:
+        ev = cancel_ev or self._cancel_event
+        tid = task_id or str(self._task.get("id") or "")
         ffmpeg = (self.cfg.get("mix") or {}).get("ffmpeg", "ffmpeg")
         try:
             done = 0
             total = len(files)
             for idx, src in enumerate(files, 1):
-                if self._cancelled:
+                if ev.is_set():
                     return
                 self._update(
+                    task_id=tid,
                     progress=round(0.05 + 0.90 * (idx - 1) / max(1, total), 3),
                     message=f"正在清洗 ({idx}/{total})：{src.name}",
                 )
@@ -966,17 +1537,18 @@ print(json.dumps(out))
                     ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                     "-i", str(src), "-af", af, "-ar", "32000", "-ac", "1", "-c:a", "pcm_s16le",
                     str(dst),
-                ])
+                ], cancel_event=ev)
                 if rc == 0 and dst.is_file() and dst.stat().st_size > 16000:
                     done += 1
                     self._log(f"已清洗：{dst.name}")
                 else:
                     self._log(f"跳过异常文件：{src.name}")
-            if self._cancelled:
+            if ev.is_set():
                 return
             if not done:
                 raise RuntimeError("未能产出有效清洗文件")
             self._update(
+                task_id=tid,
                 status="done",
                 stage="done",
                 progress=1.0,
@@ -984,16 +1556,29 @@ print(json.dumps(out))
                 finished_at=time.time(),
             )
         except Exception as exc:  # noqa: BLE001
-            if self._cancelled:
+            if ev.is_set():
                 return
             self._log(f"[错误] {exc}")
             self._update(
+                task_id=tid,
                 status="failed",
                 stage="failed",
                 error=str(exc),
                 message=f"清洗失败：{exc}",
                 finished_at=time.time(),
             )
+        finally:
+            with self._lock:
+                if self._worker_thread is threading.current_thread():
+                    self._worker_thread = None
+                if ev.is_set() and self._task.get("id") == tid and self._task.get("status") in ("running", "cancelling"):
+                    if not self._proc_tree_alive_locked():
+                        self._task.update(
+                            status="cancelled",
+                            stage="cancelled",
+                            message="任务已手动停止",
+                            finished_at=time.time(),
+                        )
 
 
 _DISCRIMINATOR_RE = re.compile(r"^(?:f0)?D_\d+\.pth$", re.IGNORECASE)
@@ -1033,6 +1618,41 @@ def _models_root(cfg: dict[str, Any]) -> Path:
         root = cwd / "logs"
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+UPLOAD_FOLDER = '.cover-uploads'
+
+
+def upload_root(cfg):
+    root = _models_root(cfg).resolve() / UPLOAD_FOLDER
+    if root.resolve() != root or root.is_symlink():
+        raise ValueError('上传根目录不能是链接')
+    return root
+
+
+def upload_folder(cfg, name):
+    if not re.fullmatch(r'[\w-]{1,48}', name) or Path(name).is_reserved():
+        raise ValueError('上传名称仅允许中英文、数字、下划线或短横线，最多 48 字')
+    folder = upload_root(cfg) / name
+    if folder.is_symlink() or folder.resolve() != folder:
+        raise ValueError('上传目录不能是链接')
+    return folder
+
+
+def upload_files(folder):
+    files = sorted(folder.iterdir())
+    for f in files:
+        if (f.is_symlink() or f.resolve() != f or not f.is_file() or f.stat().st_nlink != 1
+                or f.suffix.lower() not in ('.pth', '.index')):
+            raise ValueError('目录包含非受管文件，已保护')
+    return files
+
+
+def _model_leaf(name):
+    if (not name or name.startswith('.') or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+            or Path(name).is_reserved()):
+        raise ValueError('模型文件名无效')
+    return name
 
 
 def import_external_model(
@@ -1088,13 +1708,13 @@ def import_external_model(
             # 优先非 G_*.pth
             pth_members.sort(key=lambda m: (bool(_GENERATOR_CKPT_RE.match(Path(m.filename).name)), -m.file_size))
             chosen_pth = pth_members[0]
-            saved_pth = dest_dir / Path(chosen_pth.filename).name
+            saved_pth = dest_dir / _model_leaf(Path(chosen_pth.filename).name)
             with zf.open(chosen_pth, "r") as rf, saved_pth.open("wb") as wf:
                 shutil.copyfileobj(rf, wf)
             if idx_members and idx_src is None:
                 idx_members.sort(key=lambda m: -m.file_size)
                 chosen_idx = idx_members[0]
-                saved_idx = dest_dir / Path(chosen_idx.filename).name
+                saved_idx = dest_dir / _model_leaf(Path(chosen_idx.filename).name)
                 with zf.open(chosen_idx, "r") as rf, saved_idx.open("wb") as wf:
                     shutil.copyfileobj(rf, wf)
     elif src.is_dir():
@@ -1153,15 +1773,18 @@ def save_uploaded_model_file(
     if ext == ".pth" and _is_discriminator_pth(base):
         raise ValueError("这是判别器训练存档（D_*.pth），请上传推理导出的 .pth 权重")
 
-    safe_name = _safe_model_folder_name(model_name, fallback=_safe_model_folder_name(Path(base).stem))
-    dest_dir = _models_root(cfg) / safe_name
+    _model_leaf(base)
+    safe_name = model_name or Path(base).stem
+    dest_dir = upload_folder(cfg, safe_name)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    upload_files(dest_dir)
 
     if ext == ".zip":
         tmp_zip = dest_dir / f".upload_{int(time.time())}.zip"
         try:
             tmp_zip.write_bytes(raw)
-            return import_external_model(cfg, model_name=safe_name, pth_path=str(tmp_zip))
+            managed_cfg = {**cfg, 'rvc': {**cfg['rvc'], 'models_dir': str(dest_dir.parent)}}
+            return import_external_model(managed_cfg, model_name=safe_name, pth_path=str(tmp_zip))
         finally:
             tmp_zip.unlink(missing_ok=True)
 
@@ -1213,6 +1836,10 @@ STANDALONE_MODEL_IMPORT_HTML = r"""<!doctype html>
     <input type="file" id="files" multiple accept=".pth,.index,.zip" style="display:none">
   </div>
   <button class="btn" id="go">上传并导入模型</button>
+  <h2>模型管理</h2>
+  <p class="tip">与音色列表同步。删除前请核对文件，同名模型按所在目录区分。</p>
+  <button id="refresh" type="button">刷新列表</button>
+  <div id="uploads" aria-live="polite"></div>
   <div class="log" id="log"></div>
 </div></div>
 <script>
@@ -1239,10 +1866,48 @@ btn.onclick=async()=>{
       const j=await r.json().catch(()=>({}));
       if(!r.ok)throw new Error(j.detail||('HTTP '+r.status));
     }
-    log.innerHTML='<span class="ok">导入成功！模型「'+modelName+'」已加入音色库，回到麦麦 WebUI「麦弦 → 音色路由」刷新即可选用。</span>';
-  }catch(e){log.innerHTML='<span class="err">导入失败：'+e.message+'</span>';}
-  finally{btn.disabled=false;}
+    log.textContent='导入成功：'+modelName;
+  }catch(e){log.textContent='导入失败：'+e.message;}
+  finally{btn.disabled=false;await refreshUploads();}
 };
+const uploads=document.getElementById('uploads'), keyInput=document.getElementById('key');
+async function api(url,method='GET'){
+  const key=keyInput.value.trim();
+  const r=await fetch(url,{method,cache:'no-store',headers:key?{Authorization:'Bearer '+key}:{}});
+  const data=await r.json();
+  if(!r.ok)throw new Error(data.detail||('HTTP '+r.status));
+  return data;
+}
+let revision=0;
+async function refreshUploads(){
+  const current=++revision;
+  uploads.textContent='正在读取…';
+  try{
+    const {models}=await api('/models/uploads');
+    if(current!==revision)return;
+    uploads.textContent=models.length?'':'暂无模型';
+    for(const m of models){
+      const row=document.createElement('p'), del=document.createElement('button');
+      row.textContent=m.name+'（'+m.model+'） '+m.protected+' ';
+      del.textContent='删除';del.disabled=Boolean(m.protected);
+      del.onclick=async()=>{
+        const lines=['永久删除以下文件？',...m.files];
+        if(m.retained_index)lines.push('保留索引：'+m.retained_index);
+        lines.push('引用已删文件的预设需要重新选择音色。预设不会自动更新，此操作无法撤销。');
+        if(!window.confirm(lines.join('\n')))return;
+        del.disabled=true;
+        const id=encodeURIComponent(m.id);
+        try{await api('/models/uploads/'+id+'?confirm='+encodeURIComponent(m.confirm),'DELETE');log.textContent='已删除：'+m.name;}
+        catch(e){log.textContent='删除失败：'+e.message;}
+        finally{await refreshUploads();}
+      };
+      row.append(del);uploads.append(row);
+    }
+  }catch(e){if(current===revision)uploads.textContent='列表读取失败：'+e.message;}
+}
+document.getElementById('refresh').onclick=refreshUploads;
+keyInput.onchange=refreshUploads;
+refreshUploads();
 </script>
 </body></html>"""
 

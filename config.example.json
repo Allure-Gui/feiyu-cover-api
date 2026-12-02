@@ -2,6 +2,7 @@
   "host": "0.0.0.0",
   "port": 19655,
   "api_key": "",
+  "compute_profile": "eco",
   "data_dir": "~/.local/share/feiyu-cover/jobs",
   "rvc": {
     "python": "/home/YOUR_USER/.local/share/feiyu-voice/cuda/rvc/venv/bin/python",
@@ -23,6 +24,7 @@
     "nice": 10,
     "trim_silence": true,
     "auto_pitch": true,
+    "auto_pitch_allow_semitone": false,
     "auto_pitch_threshold_hz": 165.0,
     "f0_autotune": false,
     "f0_autotune_strength": 0.5,
@@ -37,6 +39,7 @@
     "purify_vocals": true,
     "karaoke_model": "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
     "dereverb_model": "UVR-DeEcho-DeReverb.pth",
+    "rescue_lead": false,
     "keep_harmony_db": -4.0,
     "device": "cuda",
     "segment": 7,
@@ -57,7 +60,7 @@
     "bitrate": "320k",
     "loudnorm": true,
     "sample_rate": 44100,
-    "follow_pitch": true,
+    "follow_pitch": false,
     "vocal_eq": true,
     "vocal_presence_db": 2.0,
     "vocal_deess_db": -2.2,
@@ -67,8 +70,8 @@
     "vocal_gate_on": true,
     "vocal_compress": true,
     "vocal_reverb": true,
-    "vocal_reverb_mix": 0.05,
-    "inst_vocal_pocket_db": -2.2,
+    "vocal_reverb_mix": 0.06,
+    "inst_vocal_pocket_db": -1.5,
     "voice_clip": true,
     "voice_clip_seconds": 60,
     "voice_clip_offset_ratio": 0.3,
@@ -77,8 +80,8 @@
     "voice_bitrate": "192k",
     "auto_gain": true,
     "loudness_mode": "lufs",
-    "vocal_target_db": -11.5,
-    "inst_target_db": -18.5,
+    "vocal_target_db": -12.0,
+    "inst_target_db": -15.5,
     "min_vocal_db": -45.0,
     "min_vocal_active_ratio": 0.3
   },
@@ -92,6 +95,7 @@
     "cookie": "",
     "search_limit": 8,
     "bili_enabled": true,
+    "bili_preview_mix": true,
     "bili_fallback": true,
     "meting_enabled": true,
     "order": [
@@ -118,8 +122,8 @@
   },
   "cleanup": {
     "enabled": true,
-    "max_age_days": 7,
-    "max_size_mb": 2048,
+    "max_age_days": 14,
+    "max_size_mb": 4096,
     "keep_jobs": 30,
     "check_interval_hours": 24
   }

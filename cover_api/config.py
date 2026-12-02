@@ -7,10 +7,109 @@ import os
 from pathlib import Path
 from typing import Any
 
+COMPUTE_PROFILES: dict[str, dict[str, Any]] = {
+    "eco": {
+        "id": "eco",
+        "label": "桌面护航（8GB 显存推荐）",
+        "short_label": "桌面护航",
+        "min_vram_gb": 8,
+        "unload_rvc_before_sep": True,
+        "separate_batch_size": 2,
+        "cpu_threads": 4,
+        "ffmpeg_threads": 4,
+        "nice": 10,
+        "idle_unload_seconds": 180,
+        "description": "分离前释放 RVC 显存，低优先级限 4 核，保障 8GB 显卡与桌面丝滑流畅。",
+    },
+    "balanced": {
+        "id": "balanced",
+        "label": "均衡加速（12–16GB 显存）",
+        "short_label": "均衡加速",
+        "min_vram_gb": 12,
+        "unload_rvc_before_sep": False,
+        "separate_batch_size": 4,
+        "cpu_threads": 8,
+        "ffmpeg_threads": 8,
+        "nice": 0,
+        "idle_unload_seconds": 300,
+        "description": "放开至 8 线程与 batch=4，分离期尽量保活 RVC 省去冷启动，OOM 自动回退。",
+    },
+    "turbo": {
+        "id": "turbo",
+        "label": "满血算力（24GB+ 如 RTX 4090 / 5090）",
+        "short_label": "满血算力",
+        "min_vram_gb": 24,
+        "unload_rvc_before_sep": False,
+        "separate_batch_size": 8,
+        "cpu_threads": 12,
+        "ffmpeg_threads": 12,
+        "nice": 0,
+        "idle_unload_seconds": 600,
+        "description": "RVC 常驻零冷启、分离 batch=8、最高 12 线程全速运行，遇到显存不足仍自动降档保底。",
+    },
+}
+
+
+def normalize_compute_profile(raw: Any) -> str:
+    val = str(raw or "eco").strip().lower()
+    if val in COMPUTE_PROFILES:
+        return val
+    return "eco"
+
+
+def recommend_compute_profile(vram_total_mb: int | float | None) -> str:
+    if not vram_total_mb:
+        return "eco"
+    gb = float(vram_total_mb) / 1024.0
+    if gb >= 22.0:
+        return "turbo"
+    if gb >= 11.5:
+        return "balanced"
+    return "eco"
+
+
+def resolve_compute_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """返回当前生效的算力运行参数（兼容未配置 compute_profile 的旧配置/测试配置）。"""
+    profile_id = normalize_compute_profile(cfg.get("compute_profile"))
+    prof = COMPUTE_PROFILES[profile_id]
+    cpu_cap = os.cpu_count() or 4
+    sep_cfg = cfg.get("separate") or {}
+    rvc_cfg = cfg.get("rvc") or {}
+    mix_cfg = cfg.get("mix") or {}
+    if profile_id == "eco":
+        return {
+            "profile": profile_id,
+            "label": prof["label"],
+            "short_label": prof["short_label"],
+            "unload_rvc_before_sep": True,
+            "separate_batch_size": int(sep_cfg.get("batch_size", prof["separate_batch_size"])),
+            "cpu_threads": max(1, min(int(sep_cfg.get("cpu_threads", prof["cpu_threads"])), cpu_cap)),
+            "rvc_cpu_threads": max(1, min(int(rvc_cfg.get("cpu_threads", prof["cpu_threads"])), cpu_cap)),
+            "ffmpeg_threads": max(1, min(int(mix_cfg.get("ffmpeg_threads", prof["ffmpeg_threads"])), cpu_cap)),
+            "nice": int(sep_cfg.get("nice", prof["nice"])),
+            "rvc_nice": int(rvc_cfg.get("nice", prof["nice"])),
+            "idle_unload_seconds": int(rvc_cfg.get("idle_unload_seconds", prof["idle_unload_seconds"])),
+        }
+    return {
+        "profile": profile_id,
+        "label": prof["label"],
+        "short_label": prof["short_label"],
+        "unload_rvc_before_sep": bool(prof["unload_rvc_before_sep"]),
+        "separate_batch_size": max(int(sep_cfg.get("batch_size", 1)), int(prof["separate_batch_size"])),
+        "cpu_threads": max(1, min(int(prof["cpu_threads"]), cpu_cap)),
+        "rvc_cpu_threads": max(1, min(int(prof["cpu_threads"]), cpu_cap)),
+        "ffmpeg_threads": max(1, min(int(prof["ffmpeg_threads"]), cpu_cap)),
+        "nice": int(prof["nice"]),
+        "rvc_nice": int(prof["nice"]),
+        "idle_unload_seconds": max(int(rvc_cfg.get("idle_unload_seconds", 180)), int(prof["idle_unload_seconds"])),
+    }
+
+
 DEFAULTS: dict[str, Any] = {
     "host": "0.0.0.0",
     "port": 19655,
     "api_key": "",
+    "compute_profile": "eco",
     "data_dir": str(Path.home() / ".local/share/feiyu-cover/jobs"),
     "rvc": {
         "python": "",
@@ -35,6 +134,7 @@ DEFAULTS: dict[str, Any] = {
         "nice": 10,
         "trim_silence": True,
         "auto_pitch": True,
+        "auto_pitch_allow_semitone": False,
         "auto_pitch_threshold_hz": 165.0,
         "f0_autotune": False,
         "f0_autotune_strength": 0.5,
@@ -58,6 +158,8 @@ DEFAULTS: dict[str, Any] = {
         "purify_vocals": True,
         "karaoke_model": "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
         "dereverb_model": "UVR-DeEcho-DeReverb.pth",
+        # 误拆主唱救回：真机听验通过前默认显式开启，避免改变既有默认分离缓存行为
+        "rescue_lead": False,
         "keep_harmony_db": -4.0,
         "device": "cuda",
         "segment": 7,
@@ -82,9 +184,8 @@ DEFAULTS: dict[str, Any] = {
         "bitrate": "320k",
         "loudnorm": True,
         "sample_rate": 44100,
-        # 伴奏跟随移调：仅非八度移调（如 ±4）才需要跟随；±12/±24 音名不变，
-        # 跟随反而会用 asetrate 破坏鼓点/贝斯音色，故 pipeline 会自动跳过。
-        "follow_pitch": True,
+        # 伴奏跟随移调：默认关闭，翻唱保持原曲伴奏原调原味（自动选调仅在 0/±12 纯八度择优，天然协和不跑调）。
+        "follow_pitch": False,
         # 人声增强：转换出来的人声没做过混音处理，直接怼伴奏会发闷、发小
         "vocal_eq": True,
         "vocal_presence_db": 2.0,   # 3.2kHz 清晰度（温和不刺耳）
@@ -128,8 +229,9 @@ DEFAULTS: dict[str, Any] = {
         # GD 聚合源（gdstudio，仅保留实测可用的 netease）
         "gd_api": "https://music-api.gdstudio.xyz/api.php",
         "gd_sources": ["netease"],
-        # B 站音源（补 B 站独占的二创/鬼畜版本）
+        # B 站音源（自动搜歌并发混入高清完整版，并补 B 站独占二创/原唱版本）
         "bili_enabled": True,
+        "bili_preview_mix": True,
         "bili_search_api": "https://api.bilibili.com/x/web-interface/search/type",
         "bili_view_api": "https://api.bilibili.com/x/web-interface/view",
         "bili_play_api": "https://api.bilibili.com/x/player/playurl",
@@ -142,11 +244,11 @@ DEFAULTS: dict[str, Any] = {
         "max_song_seconds": 420,
         "max_queue": 8,
     },
-    # 缓存清理：按天数 / 总容量 / 任务数三种阈值，任一超阈值即清理最旧的文件。
+    # 缓存清理：按天数 / 总容量 / 任务数三种阈值，任一超阈值即清理最旧的文件（常唱曲库永久保留）。
     "cleanup": {
         "enabled": True,           # 是否启用自动清理（启动时 + 每 24 小时）
-        "max_age_days": 7,         # 缓存文件保留天数，0 = 不按时间清
-        "max_size_mb": 2048,       # 缓存总容量上限 MB，0 = 不按容量清
+        "max_age_days": 14,        # 缓存文件保留天数，0 = 不按时间清
+        "max_size_mb": 4096,       # 缓存总容量上限 MB，0 = 不按容量清
         "keep_jobs": 30,           # 保留最近 N 个任务目录，0 = 不按数量清
         "check_interval_hours": 24,  # 自动检查间隔（小时）
     },

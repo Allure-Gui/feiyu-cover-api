@@ -52,27 +52,35 @@ def _c(code: str, text: str) -> str:
     return f"\033[{code}m{text}\033[0m"
 
 
+def _safe_print(text: str) -> None:
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def banner(title: str) -> None:
-    print()
-    print(_c("36;1", "=" * 62))
-    print(_c("36;1", f"  {title}"))
-    print(_c("36;1", "=" * 62))
+    _safe_print("")
+    _safe_print(_c("36;1", "=" * 62))
+    _safe_print(_c("36;1", f"  {title}"))
+    _safe_print(_c("36;1", "=" * 62))
 
 
 def step(idx: str, msg: str) -> None:
-    print(_c("33;1", f"\n[{idx}] {msg}"))
+    _safe_print(_c("33;1", f"\n[{idx}] {msg}"))
 
 
 def ok(msg: str) -> None:
-    print(_c("32", f"  ✓ {msg}"))
+    _safe_print(_c("32", f"  ✓ {msg}"))
 
 
 def warn(msg: str) -> None:
-    print(_c("33", f"  ! {msg}"))
+    _safe_print(_c("33", f"  ! {msg}"))
 
 
 def err(msg: str) -> None:
-    print(_c("31;1", f"  ✗ {msg}"))
+    _safe_print(_c("31;1", f"  ✗ {msg}"))
 
 
 def venv_python(venv_dir: Path) -> Path:
@@ -304,6 +312,7 @@ def ensure_config(rvc_py: Path, sep_py: Path, ffmpeg: str, ffprobe: str, has_gpu
     cfg = json.loads(example.read_text(encoding="utf-8")) if example.is_file() else {}
     cfg["host"] = "0.0.0.0"
     cfg["port"] = int(port)
+    cfg.setdefault("compute_profile", "eco")
     cfg["data_dir"] = str(DATA_DIR)
 
     rvc = cfg.setdefault("rvc", {})
@@ -314,6 +323,7 @@ def ensure_config(rvc_py: Path, sep_py: Path, ffmpeg: str, ffprobe: str, has_gpu
     rvc["model"] = ""
     rvc["index"] = ""
     rvc["index_rate"] = 0.55
+    rvc.setdefault("auto_pitch_allow_semitone", False)
 
     sep = cfg.setdefault("separate", {})
     sep["python"] = str(sep_py)
@@ -321,15 +331,39 @@ def ensure_config(rvc_py: Path, sep_py: Path, ffmpeg: str, ffprobe: str, has_gpu
     sep["model_dir"] = str(SEP_MODEL_DIR)
     sep["device"] = "cuda" if has_gpu else "cpu"
     sep["batch_size"] = 2 if has_gpu else 1
+    sep.setdefault("rescue_lead", False)
 
     mix = cfg.setdefault("mix", {})
     mix["ffmpeg"] = ffmpeg or "ffmpeg"
     mix["ffprobe"] = ffprobe or "ffprobe"
+    mix.setdefault("follow_pitch", False)
+
+    source = cfg.setdefault("source", {})
+    source.setdefault("bili_preview_mix", True)
+
+    cleanup = cfg.setdefault("cleanup", {})
+    cleanup.setdefault("max_age_days", 14)
+    cleanup.setdefault("max_size_mb", 4096)
 
     target = ROOT / "config.json"
     target.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     ok(f"已自动生成开箱即用配置：{target}")
     return target
+
+
+def resolve_runtime_port(cli_port: int | None) -> int:
+    """优先使用命令行显式端口；未指定时从实际部署 config.json 读取，再回退 19655。"""
+    if cli_port is not None:
+        return int(cli_port)
+    existing = find_existing_config()
+    if existing is not None:
+        try:
+            data = json.loads(existing.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("port"):
+                return int(data["port"])
+        except Exception:  # noqa: BLE001
+            pass
+    return 19655
 
 
 def port_open(port: int) -> bool:
@@ -338,10 +372,22 @@ def port_open(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def start_api(service_py: Path, port: int) -> None:
+def probe_health(port: int, timeout: float = 1.5) -> dict | None:
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/health", headers={"User-Agent": "MaiChord-Setup"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def start_api(service_py: Path, port: int) -> int:
     if port_open(port):
         ok(f"端口 {port} 已有服务在运行！直接访问：http://127.0.0.1:{port}/studio")
-        return
+        return 0
 
     banner("麦弦翻唱 API 正在启动")
     print(f"  API 地址       ：http://127.0.0.1:{port}")
@@ -351,11 +397,61 @@ def start_api(service_py: Path, port: int) -> None:
     print("  （保持这个窗口别关就行，按 Ctrl+C 停止服务）\n")
     env = os.environ.copy()
     env.setdefault("PYTHONPATH", str(ROOT))
-    subprocess.run(
+    res = subprocess.run(
         [str(service_py), "-m", "uvicorn", "cover_api.app:app", "--host", "0.0.0.0", "--port", str(port)],
         cwd=str(ROOT),
         env=env,
     )
+    return int(res.returncode)
+
+
+def _start_and_verify_updated_api(
+    service_py: Path,
+    port: int,
+    expected_version: str,
+    *,
+    timeout: float = 25.0,
+) -> tuple[bool, subprocess.Popen | None, str]:
+    """拉起新版 Uvicorn 并轮询 /health 校验目标版本就绪；失败时自动终止残留进程。"""
+    import time as _time
+
+    env = os.environ.copy()
+    env.setdefault("PYTHONPATH", str(ROOT))
+    try:
+        proc = subprocess.Popen(
+            [str(service_py), "-m", "uvicorn", "cover_api.app:app", "--host", "0.0.0.0", "--port", str(port)],
+            cwd=str(ROOT),
+            env=env,
+        )
+    except OSError as exc:
+        return False, None, f"启动新版服务进程失败：{exc}"
+    deadline = _time.monotonic() + max(2.0, timeout)
+    last_reason = "健康检查未在超时内就绪"
+    while _time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            return False, None, f"新版服务进程异常退出（退出码 {rc}）"
+        h = probe_health(port, timeout=1.2)
+        if h and h.get("status") == "ok":
+            actual_ver = str(h.get("version") or "").strip()
+            from cover_api import updater as _upd
+
+            if not expected_version or (actual_ver and _upd.parse_semver(actual_ver) == _upd.parse_semver(expected_version)):
+                return True, proc, ""
+            last_reason = f"健康检查返回版本 v{actual_ver or '?'} 与预期 v{expected_version} 不一致"
+        _time.sleep(0.5)
+
+    # 超时或版本不符：确保清理启动的新进程并等待端口释放
+    try:
+        proc.terminate()
+        proc.wait(timeout=4.0)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+            proc.wait(timeout=3.0)
+        except Exception:  # noqa: BLE001
+            pass
+    return False, None, last_reason
 
 
 def main() -> int:
@@ -363,11 +459,17 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="仅检测本机环境，不安装也不启动")
     parser.add_argument("--install-only", action="store_true", help="仅完成环境安装与配置生成，不启动服务")
     parser.add_argument("--start-only", action="store_true", help="跳过安装检查，直接启动服务")
-    parser.add_argument("--no-mirror", action="store_true", help="不使用国内清华 PyPI 镜像源")
-    parser.add_argument("--port", type=int, default=19655, help="监听端口（默认 19655）")
+    parser.add_argument("--update", action="store_true", help="无损更新 API 代码并按需增量同步依赖（保留 runtime/配置/模型）")
+    parser.add_argument("--target-version", default="", help="配合 --update 指定目标标签（如 v0.3.2），留空自动获取最新 Release")
+    parser.add_argument("--sha256", default="", help="配合 --update 指定可信源码包 SHA-256 校验摘要")
+    parser.add_argument("--allow-downgrade", action="store_true", help="配合 --update 显式允许降级")
+    parser.add_argument("--force", action="store_true", help="配合 --update 忽略本地 Git 未提交改动保护")
+    parser.add_argument("--no-mirror", action="store_true", help="不使用国内清华 PyPI 镜像源与 GitHub 镜像")
+    parser.add_argument("--port", type=int, default=None, help="监听端口（默认读取 config.json 或 19655）")
     args = parser.parse_args()
+    runtime_port = resolve_runtime_port(args.port)
 
-    banner("麦弦翻唱 API · 一键安装与启动 (v0.3.1)")
+    banner("麦弦翻唱 API · 一键安装与启动 (v0.3.2)")
     print(f"  系统环境：{platform.system()} {platform.release()} | Python {sys.version.split()[0]}")
     print(f"  安装目录：{ROOT}")
 
@@ -391,6 +493,78 @@ def main() -> int:
 
     use_mirror = not args.no_mirror
     try:
+        if args.update:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            from cover_api import updater
+
+            proc_to_wait: subprocess.Popen | None = None
+            with updater.directory_update_lock(ROOT):
+                svc_py: Path | None = None
+                if not args.install_only:
+                    cand = venv_python(SERVICE_VENV)
+                    if not cand.is_file():
+                        cand = venv_python(ROOT / ".venv")
+                    if not cand.is_file():
+                        err("未找到已创建的 API 虚拟环境（runtime/service-venv 或 .venv），无法验证新版启动；请先运行「一键安装与启动.bat」或显式加 --install-only 仅更新源码。")
+                        return 1
+                    svc_py = cand
+
+                if port_open(runtime_port):
+                    warn(
+                        f"检测到端口 {runtime_port} 已有服务在运行，请先停止服务（可运行「停止服务.bat」）后再更新，"
+                        "或改用插件内「一键更新」自动托管重启。"
+                    )
+                    return 2
+
+                step("1/2", "下载并按白名单无损更新 API 代码（保留 runtime / 配置 / 模型 / 常唱曲库）")
+                result = updater.perform_update(
+                    ROOT,
+                    target_tag=args.target_version,
+                    use_mirror=use_mirror,
+                    force=args.force,
+                    allow_downgrade=args.allow_downgrade,
+                    expected_sha256=args.sha256,
+                    acquire_lock=False,
+                )
+                ok(
+                    f"文件同步完成：v{result['old_version'] or '?'} -> v{result['new_version'] or '?'} "
+                    f"（同步 {result['updated_files']} 个文件，备份于 {result['backup_dir']}）"
+                )
+                if result["requirements_changed"]:
+                    ok("检测到 requirements.txt 更新，已对 API 服务虚拟环境完成增量同步")
+                else:
+                    ok("核心依赖无变化，已跳过重复安装")
+
+                if args.install_only:
+                    return 0
+
+                step("2/2", f"启动并验证新版麦弦翻唱 API（端口 {runtime_port}，目标 v{result['new_version']}）")
+                assert svc_py is not None
+
+                started_ok, proc, fail_reason = _start_and_verify_updated_api(
+                    svc_py, runtime_port, result["new_version"],
+                )
+                if not started_ok:
+                    err(f"新版后端启动验证失败（{fail_reason}），正在自动回滚旧版 v{result['old_version'] or '?'} ...")
+                    bdir = Path(result["backup_dir"])
+                    if bdir.is_dir():
+                        updater.restore_backup(ROOT, bdir)
+                        if result["requirements_changed"]:
+                            req_ok = updater.restore_service_requirements(
+                                ROOT, bdir, use_mirror=use_mirror, service_python=svc_py,
+                            )
+                            if not req_ok:
+                                err("注意：旧版源码已还原，但依赖环境自动还原未完全通过，请核查 service-venv。")
+                    err("已自动回滚至更新前版本，请检查错误日志后重试。")
+                    return 1
+
+                ok(f"新版麦弦翻唱 API v{result['new_version']} 已就绪：http://127.0.0.1:{runtime_port}")
+                proc_to_wait = proc
+
+            assert proc_to_wait is not None
+            return int(proc_to_wait.wait())
+
         if args.start_only:
             svc_py = venv_python(SERVICE_VENV)
             if not svc_py.is_file():
@@ -398,8 +572,7 @@ def main() -> int:
             if not svc_py.is_file():
                 err("未找到已安装的 API 虚拟环境，请先运行不带 --start-only 的一键安装！")
                 return 1
-            start_api(svc_py, args.port)
-            return 0
+            return start_api(svc_py, runtime_port)
 
         step("1/5", "检查 / 准备 FFmpeg 音频引擎")
         ff, fp = ensure_ffmpeg()
@@ -414,10 +587,10 @@ def main() -> int:
         rvc_py = install_rvc_env(has_gpu, use_mirror)
 
         step("5/5", "生成开箱即用的 config.json")
-        ensure_config(rvc_py, sep_py, ff, fp, has_gpu, args.port)
+        ensure_config(rvc_py, sep_py, ff, fp, has_gpu, runtime_port)
 
         if not args.install_only:
-            start_api(svc_py, args.port)
+            return start_api(svc_py, runtime_port)
         else:
             ok("一键安装全部完成！之后双击「一键安装与启动.bat」即可秒启服务。")
         return 0

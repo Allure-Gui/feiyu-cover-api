@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -33,6 +34,14 @@ logger = logging.getLogger("cover.rvc_worker")
 def _file_identity(path: Path) -> tuple[str, int, int]:
     stat = path.stat()
     return str(path.resolve()), stat.st_size, stat.st_mtime_ns
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 # ============================================================================
@@ -125,6 +134,8 @@ class RvcWorkerPool:
         threads = str(max(1, min(int(rvc_cfg.get("cpu_threads", 4)), os.cpu_count() or 4)))
         nice_val = int(rvc_cfg.get("nice", 10))
         env = os.environ.copy()
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         env.setdefault("OMP_NUM_THREADS", threads)
         env.setdefault("MKL_NUM_THREADS", threads)
@@ -144,6 +155,8 @@ class RvcWorkerPool:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
         self._proc = proc
@@ -323,9 +336,16 @@ POOL = RvcWorkerPool()
 # ============================================================================
 def _serve_main() -> None:
     """运行在 RVC venv 内的常驻推理循环。"""
-    # 1. 把标准 stdout 隔离出来专用于 JSON-lines IPC；Applio 的 print 全部重定向到 stderr
+    # 1. 强制固定协议管道与诊断日志为 UTF-8（兼容中文 Windows cp936 默认代码页）
+    if hasattr(sys.stdin, "reconfigure"):
+        with contextlib.suppress(Exception):
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        with contextlib.suppress(Exception):
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    # 把标准 stdout 隔离出来专用于 JSON-lines IPC；Applio 的 print 全部重定向到 stderr
     ipc_fd = os.dup(1)
-    ipc_out = os.fdopen(ipc_fd, "w", buffering=1, encoding="utf-8")
+    ipc_out = os.fdopen(ipc_fd, "w", buffering=1, encoding="utf-8", errors="replace")
     os.dup2(2, 1)
     sys.stdout = sys.stderr
 
@@ -345,7 +365,10 @@ def _serve_main() -> None:
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     import gc
+    import shutil
+    import tempfile
     import traceback
+    import uuid
     import numpy as np
     import soundfile as sf
     import torch
@@ -363,22 +386,91 @@ def _serve_main() -> None:
     from rvc.infer.infer import VoiceConverter
     from rvc.lib.utils import load_audio_infer
 
-    vc = VoiceConverter()
-    # 缓存 FAISS index，避免连续换声或同一模型反复从磁盘读取 130~260MB 索引
-    index_cache: dict[str, tuple[Any, Any]] = {}
+    if __package__:
+        from .rvc_pitch import (
+            OCTAVE_PITCH_KEYS,
+            SMART_PITCH_KEYS,
+            process_f0,
+            resolve_pitch_request,
+            select_smart_pitch,
+            summarize_f0,
+            validate_pitch_cost_curve,
+            voiced_f0,
+        )
+        from .rvc_pitch_calibration import validate_pitch_calibration
+    else:
+        from rvc_pitch import (
+            OCTAVE_PITCH_KEYS,
+            SMART_PITCH_KEYS,
+            process_f0,
+            resolve_pitch_request,
+            select_smart_pitch,
+            summarize_f0,
+            validate_pitch_cost_curve,
+            voiced_f0,
+        )
+        from rvc_pitch_calibration import validate_pitch_calibration
 
-    def _get_cached_index(path: str):
-        if not path or not os.path.isfile(path):
-            return None, None
-        if path in index_cache:
-            return index_cache[path]
-        import faiss
-        idx = faiss.read_index(path)
-        big_npy = idx.reconstruct_n(0, idx.ntotal)
-        # 只缓存 1 个索引，防止切换多模型后 RAM 膨胀
-        index_cache.clear()
-        index_cache[path] = (idx, big_npy)
-        return idx, big_npy
+    vc = VoiceConverter()
+    # worker 私有不可变快照目录：单句柄流式校验 SHA-256 并落盘后再交给加载器，彻底根治算哈希与加载之间的 TOCTOU
+    snapshot_root = Path(tempfile.mkdtemp(prefix="feiyu-rvc-snap-"))
+    # 缓存 FAISS index，键严格绑定实际加载快照的 SHA-256
+    index_cache: dict[tuple[str, str], tuple[Any, Any]] = {}
+
+    def _snapshot_verified_file(path: str, expected_digest: str, label: str) -> tuple[Path, str]:
+        src = Path(path)
+        if not src.is_file():
+            raise RuntimeError(f"{label}已缺失（与缓存摘要不一致），已中止本次推理")
+        snap = snapshot_root / f"{uuid.uuid4().hex}_{src.name}"
+        h = hashlib.sha256()
+        try:
+            with src.open("rb") as fin, snap.open("wb") as fout:
+                while True:
+                    chunk = fin.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    fout.write(chunk)
+            actual = h.hexdigest()
+            if expected_digest and actual != expected_digest.lower():
+                raise RuntimeError(f"{label}在推理读取前已发生变更（SHA-256 不匹配），已中止本次推理")
+            return snap, actual
+        except Exception:
+            with contextlib.suppress(OSError):
+                snap.unlink(missing_ok=True)
+            raise
+
+    def _get_cached_index(path: str, expected_digest: str):
+        has_expected = bool(expected_digest and expected_digest != "no-index")
+        if not path:
+            if has_expected:
+                raise RuntimeError("索引文件已缺失（与缓存摘要不一致），已中止本次推理")
+            return None, None, None
+        src = Path(path)
+        if not src.is_file():
+            if has_expected:
+                raise RuntimeError("索引文件已缺失（与缓存摘要不一致），已中止本次推理")
+            return None, None, None
+        resolved = str(src.resolve())
+        snap, actual_digest = _snapshot_verified_file(
+            path, expected_digest if has_expected else "", "索引文件",
+        )
+        key = (resolved, actual_digest)
+        if key in index_cache:
+            idx, big_npy = index_cache[key]
+            return idx, big_npy, snap
+        try:
+            import faiss
+            idx = faiss.read_index(str(snap))
+            big_npy = idx.reconstruct_n(0, idx.ntotal)
+            # 只缓存 1 个索引，防止切换多模型后 RAM 膨胀
+            index_cache.clear()
+            index_cache[key] = (idx, big_npy)
+            return idx, big_npy, snap
+        except Exception:
+            with contextlib.suppress(OSError):
+                snap.unlink(missing_ok=True)
+            raise
 
     def _trim_leading_trailing_silence(
         audio: np.ndarray, sr: int = 16000, thresh_db: float = -50.0, pad_sec: float = 0.35
@@ -405,10 +497,10 @@ def _serve_main() -> None:
             return audio, 0, 0
         return audio[start:end].copy(), start, n - end
 
-    f0_profile_cache: dict[str, dict[str, float]] = {}
+    f0_profile_cache: dict[str, tuple[dict[str, float], str]] = {}
     DEFAULT_FEMALE_PROFILE = {"p10": 205.0, "median": 290.0, "p95": 480.0, "p99": 540.0}
 
-    def _load_model_f0_profile(mpath: str) -> dict[str, float]:
+    def _load_model_f0_profile(mpath: str) -> tuple[dict[str, float], str]:
         """自动读取当前音色模型的训练 F0 舒适音域档案（带磁盘与内存缓存）。"""
         model_dir = Path(mpath).resolve().parent
         key = str(model_dir)
@@ -421,8 +513,9 @@ def _serve_main() -> None:
                 data = json.loads(cache_file.read_text(encoding="utf-8"))
                 if all(k in data for k in ("p10", "median", "p95", "p99")):
                     prof = {k: float(data[k]) for k in ("p10", "median", "p95", "p99")}
-                    f0_profile_cache[key] = prof
-                    return prof
+                    if np.all(np.isfinite(list(prof.values()))) and min(prof.values()) > 0:
+                        f0_profile_cache[key] = (prof, "legacy_sidecar")
+                        return f0_profile_cache[key]
             except Exception:
                 pass
 
@@ -434,7 +527,7 @@ def _serve_main() -> None:
             for fp in f0_dir.glob("*.npy"):
                 try:
                     arr = np.load(fp)
-                    v = arr[arr > 55.0]
+                    v = voiced_f0(arr)
                     if len(v):
                         vals.append(v)
                 except Exception:
@@ -448,61 +541,35 @@ def _serve_main() -> None:
                         "p95": round(float(np.percentile(allv, 95)), 1),
                         "p99": round(float(np.percentile(allv, 99)), 1),
                     }
-                    f0_profile_cache[key] = prof
+                    f0_profile_cache[key] = (prof, "legacy_training_f0")
                     with contextlib.suppress(OSError):
                         cache_file.write_text(json.dumps(prof, ensure_ascii=False, indent=2), encoding="utf-8")
                     print(f"[smart-pitch] 扫描到音色 {model_dir.name} 舒适音域档案: {prof}")
-                    return prof
+                    return f0_profile_cache[key]
 
-        f0_profile_cache[key] = dict(DEFAULT_FEMALE_PROFILE)
+        f0_profile_cache[key] = (dict(DEFAULT_FEMALE_PROFILE), "default_female")
         return f0_profile_cache[key]
 
-    def _fold_octave_and_despike(f0_arr: np.ndarray) -> tuple[np.ndarray, int]:
-        """倍频误识别自动折回 + 孤立尖峰抑制（保留正常颤音与滑音，消除 >650Hz 谐波飙飞与撕裂毛刺）。"""
-        out_arr = np.array(f0_arr, dtype=np.float32, copy=True)
-        n = len(out_arr)
-        if n < 5:
-            return out_arr, 0
+    def _rmvpe():
+        if "rmvpe" not in vc.vc.f0_models:
+            from rvc.lib.predictors.f0 import RMVPE
+            vc.vc.f0_models["rmvpe"] = RMVPE(
+                device=vc.vc.device,
+                sample_rate=vc.vc.sample_rate,
+                hop_size=vc.vc.window,
+            )
+        return vc.vc.f0_models["rmvpe"]
 
-        # 1. 倍频误识别自动折回：先用正常人声带（55~620Hz）估计主唱中位基频，
-        #    将明显冲破正常人声上限的倍频/谐波尖峰（> max(650, min(720, med*2.15))）整八度折半，
-        #    保持音名完全不变的同时拉回声码器舒适音区。
-        normal_v = out_arr[(out_arr > 55.0) & (out_arr < 620.0)]
-        folded = 0
-        if len(normal_v) >= 20:
-            med_hz = float(np.median(normal_v))
-            ceil_hz = max(650.0, min(720.0, med_hz * 2.15))
-            hi_idx = np.where(out_arr > ceil_hz)[0]
-            for idx in hi_idx:
-                v = float(out_arr[idx])
-                while v > ceil_hz and v * 0.5 >= 110.0:
-                    v *= 0.5
-                out_arr[idx] = v
-                folded += 1
-
-        # 2. 孤立 1~2 帧 >60Hz 跳音毛刺平滑
-        for idx in range(1, n - 1):
-            v = out_arr[idx]
-            if v <= 55.0:
-                continue
-            l_v, r_v = out_arr[idx - 1], out_arr[idx + 1]
-            if l_v > 55.0 and r_v > 55.0:
-                nb_mid = 0.5 * (l_v + r_v)
-                if abs(v - nb_mid) > 60.0 and abs(l_v - r_v) < 35.0:
-                    out_arr[idx] = nb_mid
-        return out_arr, folded
-
-    def _detect_smart_pitch(audio_16k: np.ndarray, mpath: str) -> tuple[int, float, float, dict[str, float]]:
-        """音色感知智能变调：综合当前模型舒适音域与原唱全曲中位数/高音峰值（p95），匹配最自然不刺耳的半音数。"""
-        import math
-        from rvc.lib.predictors.f0 import RMVPE
-        prof = _load_model_f0_profile(mpath)
+    def _sample_auto_f0(
+        audio_16k: np.ndarray, repair_mode: str, legacy_request: bool,
+    ) -> tuple[np.ndarray, dict | None]:
         if vc.vc is None:
-            return 0, 0.0, 0.0, prof
+            return np.empty(0), None
 
         # 在全曲早/中/后三段均匀采样（总计最多 90 秒），确保既采到主歌也采到副歌最高音
-        sr = 16000
+        sr, hop = vc.vc.sample_rate, vc.vc.window
         n = len(audio_16k)
+        frame_breaks = ()
         if n > sr * 90:
             win = sr * 30
             s1 = audio_16k[0:win]
@@ -510,6 +577,7 @@ def _serve_main() -> None:
             s2 = audio_16k[max(0, mid - win // 2) : min(n, mid + win // 2)]
             s3 = audio_16k[max(0, n - win) : n]
             sample = np.concatenate([s1, s2, s3])
+            frame_breaks = (len(s1) // hop, (len(s1) + len(s2)) // hop)
         else:
             sample = audio_16k
 
@@ -517,79 +585,54 @@ def _serve_main() -> None:
         q999 = float(np.quantile(np.abs(sample), 0.999)) if len(sample) else 0.0
         if q999 > 0:
             sample = sample / q999
-        if "rmvpe" not in vc.vc.f0_models:
-            vc.vc.f0_models["rmvpe"] = RMVPE(
-                device=vc.vc.device,
-                sample_rate=vc.vc.sample_rate,
-                hop_size=vc.vc.window,
-            )
-        f0 = vc.vc.f0_models["rmvpe"].get_f0(sample, filter_radius=0.03)
-        f0, _ = _fold_octave_and_despike(f0)
-        valid = f0[f0 > 55.0]
-        if len(valid) < 25:
-            return 0, 0.0, 0.0, prof
+        predictor = _rmvpe()
+        f0 = predictor.get_f0(sample, filter_radius=0.03)
+        # 固定单遍预处理，确保冷启动与热 worker 对同一输入（含旧式请求）产出严格一致的选调结果
+        return process_f0(
+            f0, sample, repair_mode, sample_rate=sr, hop=hop,
+            frame_breaks=frame_breaks, legacy_passes=1,
+        )
 
-        song_med = float(np.median(valid))
-        song_p95 = float(np.percentile(valid, 95))
-        m_med = float(prof["median"])
-        m_p95 = float(prof["p95"])
-        m_p99 = float(prof["p99"])
-        m_p10 = float(prof["p10"])
+    cost_curve_cache: dict[tuple[str, str, str], dict] = {}
 
-        # 1. 同声区保护 + 低音破底防沙嗓保护：
-        #    - 女声模型遇到女声/男高假声（song_med >= 205Hz）绝不反向降调；
-        #    - 但若该歌有 >=25% 音跌破模型训练下限（m_p10 * 0.96，如ヨルシカ《老人と海》38%<200Hz）
-        #      且高音尚有余量，则温和微升 +2~+4 半音，拉出 RefineGAN 低频外推沙嗓区！
-        #    - 男声模型遇到男声原唱（song_med < 195Hz）绝不胡乱升调。
-        song_p10 = float(np.percentile(valid, 10))
-        if m_med >= 210.0 and song_med >= 205.0:
-            below_floor = float(np.mean(valid < (m_p10 * 0.96)))
-            if below_floor >= 0.25 and song_p95 < (m_p95 * 0.95):
-                safe_high = min(m_p95, m_p99 * 0.90)
-                delta_ceil = 12.0 * math.log2(safe_high / max(song_p95, song_med))
-                raw_lift = 12.0 * math.log2((m_p10 * 1.02) / max(song_p10, 75.0))
-                lift = int(round(max(0.0, min(4.0, raw_lift, delta_ceil))))
-                if lift >= 2:
-                    return lift, round(song_med, 1), round(song_p95, 1), prof
-            # 极端超高女声护栏（如《月牙湾》副歌持续 588Hz 冲破模型 p99=571Hz）：
-            # 最多只温柔降 1~2 半音（全音以内，绝不拖沉成低音），让超高音稳落模型甜区
-            if song_p95 > m_p99 * 1.02 and song_med > m_med * 1.10:
-                drop_raw = 12.0 * math.log2((m_p99 * 0.96) / max(song_p95, 1.0))
-                drop = int(round(max(-2.0, min(-1.0, drop_raw))))
-                return drop, round(song_med, 1), round(song_p95, 1), prof
-            return 0, round(song_med, 1), round(song_p95, 1), prof
-        if m_med < 190.0 and song_med < 195.0:
-            return 0, round(song_med, 1), round(song_p95, 1), prof
+    def _load_model_cost_curve(
+        mpath: str,
+        model_sha: str,
+        *,
+        explicit_curve: Any = None,
+        expected_curve_sha: str = "",
+    ) -> dict | None:
+        """按内容摘要实时加载并校验半音代价曲线（新旧文件替换冷暖严格一致）。"""
+        if explicit_curve is not None:
+            return validate_pitch_cost_curve(explicit_curve, expected_checkpoint_sha256=model_sha)
+        curve_file = Path(mpath).resolve().parent / "pitch_cost_curve.json"
+        if not curve_file.is_file():
+            if expected_curve_sha:
+                raise RuntimeError("pitch_cost_curve.json 在读取前已缺失（摘要不匹配）")
+            return None
+        actual_sha = _file_sha256(curve_file)
+        if expected_curve_sha and actual_sha != expected_curve_sha:
+            raise RuntimeError("pitch_cost_curve.json 在读取前已变更（SHA-256 不匹配）")
+        cache_key = (str(curve_file), actual_sha, model_sha)
+        if cache_key in cost_curve_cache:
+            return cost_curve_cache[cache_key]
+        data = json.loads(curve_file.read_text(encoding="utf-8"))
+        validated = validate_pitch_cost_curve(data, expected_checkpoint_sha256=model_sha)
+        assert validated is not None
+        cost_curve_cache.clear()
+        cost_curve_cache[cache_key] = validated
+        return validated
 
-        delta_med = 12.0 * math.log2(m_med / song_med)
-        if abs(delta_med) <= 3.5 and song_p95 <= m_p99 * 1.05:
-            return 0, round(song_med, 1), round(song_p95, 1), prof
-
-        # 2. 高音防尖锐硬天花板：限制移调后的副歌 p95 不冲破模型舒适高音甜区（min(p95, 0.90*p99)）
-        safe_high = min(m_p95, m_p99 * 0.90)
-        delta_ceil = 12.0 * math.log2(safe_high / max(song_p95, song_med))
-        if delta_med > 0:
-            raw = min(delta_med, delta_ceil)
-        else:
-            # 女转男等向下移调：避免低音过沉跌破模型下限
-            safe_low = max(55.0, m_p10 * 0.92)
-            song_p10 = float(np.percentile(valid, 10))
-            delta_floor = 12.0 * math.log2(safe_low / max(song_p10, 55.0))
-            raw = max(delta_med, delta_floor)
-
-        st = int(round(max(-12.0, min(12.0, raw))))
-
-        # 3. 优先吸附整八度 ±12（零伴奏移调损耗），仅在 +12 后副歌依然不刺耳时才吸附
-        if st in (10, 11) and (song_p95 * 2.0) <= m_p95 * 1.04:
-            st = 12
-        elif st in (-10, -11) and (song_med * 0.5) >= m_p10 * 0.92:
-            st = -12
-
-        # 微小偏移（±1~2 半音）直接保持原调，避免为了 1~2 半音折损伴奏原味
-        if abs(st) <= 2:
-            st = 0
-
-        return st, round(song_med, 1), round(song_p95, 1), prof
+    def _detect_smart_pitch(
+        valid: np.ndarray,
+        prof: dict[str, float],
+        *,
+        cost_curve: dict | None = None,
+        allow_semitone: bool = False,
+    ) -> tuple[int, float, float, dict]:
+        """音色感知智能变调：默认纯八度 (-12/0/+12) 保持原曲伴奏原调，显式开启才允许非八度半音。"""
+        keys = SMART_PITCH_KEYS if allow_semitone else OCTAVE_PITCH_KEYS
+        return select_smart_pitch(valid, prof, cost_curve=cost_curve, keys=keys)
 
     send({"ready": True, "device": vc.config.device, "gpu": vc.config.gpu_name or ""})
 
@@ -608,6 +651,8 @@ def _serve_main() -> None:
             send({"ok": True, "device": vc.config.device})
             continue
         if cmd == "quit":
+            with contextlib.suppress(OSError):
+                shutil.rmtree(snapshot_root, ignore_errors=True)
             send({"ok": True})
             break
         if cmd == "unload":
@@ -631,7 +676,15 @@ def _serve_main() -> None:
             output_path = str(msg["output"])
             model_path = str(msg["model"])
             index_path = str(msg.get("index") or "")
-            pitch = int(msg.get("pitch", 0))
+            index_digest = str(msg.get("index_digest") or "")
+            pitch_mode, effective_pitch, pitch_mode_source, repair_mode = resolve_pitch_request(msg)
+            calibrated_profile = None
+            if "pitch_calibration" in msg:
+                if pitch_mode != "auto":
+                    raise ValueError("pitch_calibration requires auto pitch mode")
+                calibrated_profile = validate_pitch_calibration(model_path, msg["pitch_calibration"])
+            legacy_request = (pitch_mode_source == "legacy" and "octave_repair" not in msg
+                              and calibrated_profile is None)
             index_rate = float(msg.get("index_rate", 0.28))
             protect = float(msg.get("protect", 0.45))
             volume_envelope = float(msg.get("volume_envelope", 0.25))
@@ -643,18 +696,25 @@ def _serve_main() -> None:
             f0_autotune = bool(msg.get("f0_autotune", False))
             f0_autotune_strength = float(msg.get("f0_autotune_strength", 0.5))
             trim_silence = bool(msg.get("trim_silence", True))
-            auto_pitch = bool(msg.get("auto_pitch", True))
-            auto_pitch_threshold = float(msg.get("auto_pitch_threshold_hz", 165.0))
+            # Preserve acceptance/validation of the legacy field. Selection uses the model profile.
+            if pitch_mode_source == "legacy":
+                float(msg.get("auto_pitch_threshold_hz", 165.0))
 
             # 仅当 formant_timbre != 1.0 时 StftPitchShift 才真正偏移共振峰；
             # timbre=1.0 时仅改 quefrency 不会偏移共振峰，反而白白引入相位毛刺与 4 倍耗时。
             effective_formant = formant_shifting and abs(formant_timbre - 1.0) >= 0.01
 
-            # Refresh Applio's in-memory weights when a model is replaced in-place.
-            model_identity = _file_identity(Path(model_path))
-            if getattr(vc, "_feiyu_model_identity", None) != model_identity:
-                vc.get_vc(model_path, 0)
-                vc._feiyu_model_identity = model_identity
+            # 单句柄流式校验模型权重并加载不可变快照，彻底消除算哈希与加载之间的同路径换档 TOCTOU
+            expected_model_sha = str(msg.get("checkpoint_sha256") or "").strip().lower()
+            model_snap, model_sha = _snapshot_verified_file(model_path, expected_model_sha, "模型权重")
+            try:
+                model_identity = (str(Path(model_path).resolve()), model_sha)
+                if getattr(vc, "_feiyu_model_identity", None) != model_identity:
+                    vc.get_vc(str(model_snap), 0)
+                    vc._feiyu_model_identity = model_identity
+            finally:
+                with contextlib.suppress(OSError):
+                    model_snap.unlink(missing_ok=True)
             cpt_embedder = str((vc.cpt or {}).get("embedder_model") or "").strip()
             if cpt_embedder:
                 resolved_embedder = cpt_embedder
@@ -678,24 +738,65 @@ def _serve_main() -> None:
             if trim_silence:
                 audio, lead_16k, tail_16k = _trim_leading_trailing_silence(audio, 16000)
 
-            # 3. 音色感知智能变调（仅在 pitch == 0 且开启 auto_pitch 时触发）
+            # 3. 音色感知智能变调（代价函数全候选网格搜索；非 F0 模型不支持音高引导）
             detected_f0_hz = 0.0
             detected_f0_p95_hz = 0.0
             model_f0_profile: dict[str, float] = {}
-            effective_pitch = pitch
-            if auto_pitch and pitch == 0:
-                delta, detected_f0_hz, detected_f0_p95_hz, model_f0_profile = _detect_smart_pitch(audio, model_path)
+            profile_source = "not_used"
+            pitch_selection: dict[str, Any] | None = None
+            f0_summary = {"auto_selection": None, "inference": None}
+            repair = {"mode": repair_mode, "auto_selection": None, "inference": None}
+            if not vc.use_f0:
+                if pitch_mode == "manual" and effective_pitch != 0:
+                    raise ValueError("当前模型未启用音高引导（use_f0=False），不支持非零手动变调")
+                effective_pitch = 0
+                if pitch_mode == "auto":
+                    pitch_selection = {
+                        "algorithm": "cost_grid_v2",
+                        "reason": "pitch_guidance_disabled",
+                        "best_key": 0,
+                    }
+            elif pitch_mode == "auto":
+                explicit_f0_prof = msg.get("model_f0_profile")
+                if calibrated_profile is not None:
+                    model_f0_profile, profile_source = calibrated_profile, "checkpoint_calibration"
+                elif (
+                    isinstance(explicit_f0_prof, dict)
+                    and all(k in explicit_f0_prof for k in ("p10", "median", "p95", "p99"))
+                ):
+                    model_f0_profile = {k: float(explicit_f0_prof[k]) for k in ("p10", "median", "p95", "p99")}
+                    profile_source = "request_f0_profile"
+                elif msg.get("f0_profile_disabled"):
+                    model_f0_profile, profile_source = dict(DEFAULT_FEMALE_PROFILE), "default_female"
+                else:
+                    model_f0_profile, profile_source = _load_model_f0_profile(model_path)
+                cost_curve = None if msg.get("pitch_cost_curve_disabled") else _load_model_cost_curve(
+                    model_path,
+                    model_sha,
+                    explicit_curve=msg.get("pitch_cost_curve"),
+                    expected_curve_sha=str(msg.get("pitch_cost_curve_sha256") or ""),
+                )
+                selection_f0, repair["auto_selection"] = _sample_auto_f0(audio, repair_mode, legacy_request)
+                f0_summary["auto_selection"] = summarize_f0(selection_f0)
+                allow_semitone = bool(msg.get("auto_pitch_allow_semitone", False))
+                delta, detected_f0_hz, detected_f0_p95_hz, pitch_selection = _detect_smart_pitch(
+                    voiced_f0(selection_f0),
+                    model_f0_profile,
+                    cost_curve=cost_curve,
+                    allow_semitone=allow_semitone,
+                )
                 effective_pitch = delta
                 if delta:
                     shifted_p95 = round(detected_f0_p95_hz * (2.0 ** (delta / 12.0)), 1)
                     print(
                         f"[smart-pitch] 原唱({detected_f0_hz}/{detected_f0_p95_hz}Hz) → "
                         f"模型({model_f0_profile.get('median')}/{model_f0_profile.get('p95')}Hz) "
-                        f"智能匹配变调 {delta:+d} 半音（移调后高音 p95≈{shifted_p95}Hz）"
+                        f"网格选调 {delta:+d} 半音（cost={pitch_selection.get('best_cost')} vs 原调={pitch_selection.get('original_cost')}，移调后高音 p95≈{shifted_p95}Hz）"
                     )
                 else:
                     print(
                         f"[smart-pitch] 原唱({detected_f0_hz}/{detected_f0_p95_hz}Hz) 已契合模型舒适音域，保持原调 0"
+                        f"（cost={pitch_selection.get('best_cost')}）"
                     )
 
             # 4. 只在裁剪后的有效人声段执行共振峰偏移（省 20~35% StftPitchShift CPU 时间）
@@ -712,68 +813,103 @@ def _serve_main() -> None:
                     dtype=np.float32,
                 ).flatten()
 
-            # 4.5 RMVPE 倍频误识别自动折回 + 孤立尖峰抑制（确保手动变调与智能变调都能享受）
-            if f0_method == "rmvpe" and vc.vc is not None:
-                if "rmvpe" not in vc.vc.f0_models:
-                    from rvc.lib.predictors.f0 import RMVPE
-                    vc.vc.f0_models["rmvpe"] = RMVPE(
-                        device=vc.vc.device,
-                        sample_rate=vc.vc.sample_rate,
-                        hop_size=vc.vc.window,
-                    )
-                rmv_obj = vc.vc.f0_models["rmvpe"]
-                if not getattr(rmv_obj, "_feiyu_despiked", False):
-                    _orig_get_f0 = rmv_obj.get_f0
+            # 4.5 捕获推理 F0，RMVPE 八度护栏只在本请求内生效。
+            engine = vc.vc
+            hop, pad = engine.window, engine.t_pad
+            # Applio uses centered frames on reflected audio. Exclude both pads.
+            real_frames = slice((pad + hop - 1) // hop, (pad + len(audio) + hop - 1) // hop)
+            if not vc.use_f0:
+                repair["inference"] = {"status": "pitch_guidance_disabled"}
+            elif f0_method != "rmvpe":
+                repair["inference"] = {"status": "unsupported_predictor"}
 
-                    def _smooth_get_f0(audio_in, filter_radius=0.03, _fn=_orig_get_f0):
-                        f0_arr = _fn(audio_in, filter_radius=filter_radius)
-                        try:
-                            cleaned, folded = _fold_octave_and_despike(f0_arr)
-                            if folded > 0:
+            @contextlib.contextmanager
+            def capture_inference_f0():
+                if not vc.use_f0:
+                    yield
+                    return
+                original = engine.get_f0
+
+                def capture(x, *args, **kwargs):
+                    coarse, fine = original(x, *args, **kwargs)
+                    f0_summary["inference"] = summarize_f0(fine[:len(x) // hop][real_frames])
+                    return coarse, fine
+
+                with contextlib.ExitStack() as restore:
+                    if f0_method == "rmvpe":
+                        predictor = _rmvpe()
+                        original_rmvpe = predictor.get_f0
+
+                        def guard(padded_audio, filter_radius=0.03):
+                            f0 = original_rmvpe(padded_audio, filter_radius=filter_radius)
+                            try:
+                                f0, repair["inference"] = process_f0(
+                                    f0, padded_audio, repair_mode, sample_rate=engine.sample_rate,
+                                    hop=hop, frame_slice=real_frames,
+                                )
+                            except Exception:
+                                repair["inference"] = {"status": "guard_failed", "changed_frames": 0}
+                            folded = repair["inference"].get("folded_frames", 0)
+                            if folded:
                                 print(f"[f0-guard] 已自动折回 {folded} 帧倍频误识别异常高音")
-                            return cleaned
-                        except Exception:
-                            return f0_arr
+                            return f0
 
-                    rmv_obj.get_f0 = _smooth_get_f0
-                    rmv_obj._feiyu_despiked = True
+                        predictor.get_f0 = guard
+                        restore.callback(setattr, predictor, "get_f0", original_rmvpe)
+                    engine.get_f0 = capture
+                    restore.callback(setattr, engine, "get_f0", original)
+                    yield
 
-            # 5. Execute inference with only the explicitly selected index.
+            # 5. 执行推理（单句柄不可变快照校验并复用缓存 FAISS index）
             file_index = index_path.strip().strip('"')
-            if not file_index or not os.path.isfile(file_index):
+            has_expected_idx = bool(index_digest and index_digest != "no-index")
+            if index_digest == "no-index" or (not file_index and not has_expected_idx):
+                file_index = ""
+                index_rate = 0.0
+            elif not file_index or not os.path.isfile(file_index):
+                if has_expected_idx:
+                    raise RuntimeError("索引文件已缺失（与缓存摘要不一致），已中止本次推理")
                 file_index = ""
                 index_rate = 0.0
             orig_read = None
+            idx_snap: Path | None = None
+            effective_index_path = file_index
             if file_index and index_rate > 0:
                 import faiss as _faiss_mod
                 orig_read = _faiss_mod.read_index
-                cached_idx, _ = _get_cached_index(file_index)
-                if cached_idx is not None:
-                    _faiss_mod.read_index = lambda p, _c=cached_idx, _fp=file_index: (
+                cached_idx, _, idx_snap = _get_cached_index(file_index, index_digest)
+                if cached_idx is not None and idx_snap is not None:
+                    # 推理期间把不可变快照路径传给 Applio，避免原索引被删导致静默关闭检索
+                    effective_index_path = str(idx_snap)
+                    _faiss_mod.read_index = lambda p, _c=cached_idx, _fp=effective_index_path: (
                         _c if p == _fp else orig_read(p)
                     )
             try:
-                audio_opt = vc.vc.pipeline(
-                    model=vc.hubert_model,
-                    net_g=vc.net_g,
-                    sid=0,
-                    audio=audio,
-                    pitch=effective_pitch,
-                    f0_method=f0_method,
-                    file_index=file_index,
-                    index_rate=index_rate,
-                    pitch_guidance=vc.use_f0,
-                    volume_envelope=volume_envelope,
-                    version=vc.version,
-                    protect=protect,
-                    f0_autotune=f0_autotune,
-                    f0_autotune_strength=f0_autotune_strength,
-                    proposed_pitch=False,
-                    proposed_pitch_threshold=155.0,
-                )
+                with capture_inference_f0():
+                    audio_opt = engine.pipeline(
+                        model=vc.hubert_model,
+                        net_g=vc.net_g,
+                        sid=0,
+                        audio=audio,
+                        pitch=effective_pitch,
+                        f0_method=f0_method,
+                        file_index=effective_index_path,
+                        index_rate=index_rate,
+                        pitch_guidance=vc.use_f0,
+                        volume_envelope=volume_envelope,
+                        version=vc.version,
+                        protect=protect,
+                        f0_autotune=f0_autotune,
+                        f0_autotune_strength=f0_autotune_strength,
+                        proposed_pitch=False,
+                        proposed_pitch_threshold=155.0,
+                    )
             finally:
                 if orig_read is not None:
                     _faiss_mod.read_index = orig_read
+                if idx_snap is not None:
+                    with contextlib.suppress(OSError):
+                        idx_snap.unlink(missing_ok=True)
 
             # 6. 按采样率比例补回首尾精确静音，保证与伴奏严格毫秒级对齐
             if lead_16k > 0 or tail_16k > 0:
@@ -799,9 +935,16 @@ def _serve_main() -> None:
                 "output": output_path,
                 "elapsed": round(time.time() - t0, 2),
                 "effective_pitch": effective_pitch,
+                "use_f0": bool(vc.use_f0),
+                "pitch_mode": pitch_mode,
+                "pitch_mode_source": pitch_mode_source,
+                "f0_summary": f0_summary,
+                "model_f0_profile_source": profile_source,
+                "octave_repair": repair,
                 "detected_f0_hz": detected_f0_hz,
                 "detected_f0_p95_hz": detected_f0_p95_hz,
                 "model_f0_profile": model_f0_profile,
+                "pitch_selection": pitch_selection,
                 "trimmed_seconds": round((lead_16k + tail_16k) / 16000.0, 1),
                 "tgt_sr": vc.tgt_sr,
                 "embedder_model": resolved_embedder,
